@@ -23,6 +23,7 @@ pub mod memory_probe;
 pub mod memory_routes;
 pub mod notebook_routes;
 pub mod partner_routes;
+pub mod partners_runtime_routes;
 pub mod plugins_space_routes;
 pub mod practice_routes;
 pub mod question_notebook_routes;
@@ -31,6 +32,7 @@ pub mod sessions;
 pub mod settings_routes;
 pub mod subagent_routes;
 pub mod users_routes;
+pub mod video_tail_routes;
 pub mod workbench_routes;
 pub mod workspace_system_routes;
 

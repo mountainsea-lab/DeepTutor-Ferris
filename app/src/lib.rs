@@ -4,6 +4,7 @@ pub mod phase5a_routes;
 pub mod phase5b_routes;
 pub mod phase5c_routes;
 pub mod phase5d_routes;
+pub mod phase5e_routes;
 pub mod ports;
 pub mod security_guard;
 pub mod units;
@@ -63,7 +64,7 @@ async fn front_door_status(State(state): State<AppState>) -> Json<FrontDoorStatu
 
     Json(FrontDoorStatus {
         service: "deeptutor-server",
-        phase: "phase-5d-kb-graph-cowriter-memory-plugins",
+        phase: "phase-5e-complete-rust-parity",
         mode: state.original.mode_label(),
         upstream_base: state.original.upstream_base().to_string(),
         runtime_home: state.core.paths.home.display().to_string(),

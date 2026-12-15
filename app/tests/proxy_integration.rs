@@ -532,10 +532,31 @@ async fn exposes_front_door_status_and_dual_mode_boundaries() {
         .await
         .unwrap();
     assert_eq!(status["service"], "deeptutor-server");
-    assert_eq!(status["phase"], "phase-5d-kb-graph-cowriter-memory-plugins");
+    assert_eq!(status["phase"], "phase-5e-complete-rust-parity");
     assert_eq!(status["mode"], "external_upstream");
     assert_eq!(status["permanent_boundaries"], 4);
     assert_eq!(status["replaceable_modules"], 15);
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/partner-groups")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/video-learning/materials/resolve")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "WS /ws/questions/generate")
+    );
     assert!(
         status["native_routes"]
             .as_array()
@@ -8748,4 +8769,703 @@ async fn handles_phase5d_standalone_plugins_lifecycle_skills_hub_space_mcp_and_c
         .await
         .unwrap();
     assert!(cli_del["apps"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn handles_phase5e_standalone_partners_runtime_and_partner_groups_with_websockets() {
+    let home = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(home.path());
+    let server = start_standalone_server(paths).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Create two Partners (alice & bob) and capture their IDs
+    let alice_created: Value = client
+        .post(format!("http://{server}/api/partners"))
+        .json(&json!({ "partner_id": "alice", "name": "Alice", "emoji": "🤖" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_id = alice_created["partner_id"]
+        .as_str()
+        .or_else(|| alice_created["id"].as_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(alice_id, "alice");
+
+    let bob_created: Value = client
+        .post(format!("http://{server}/api/partners"))
+        .json(&json!({ "partner_id": "bob", "name": "Bob", "emoji": "🤖" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_created["partner_id"]
+        .as_str()
+        .or_else(|| bob_created["id"].as_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(bob_id, "bob");
+
+    // 2. Partner Supervisor start/status/reload/stop + QR + Onboarding + Assets + Links + Tasks + Sessions + Chat
+    let started: Value = client
+        .post(format!("http://{server}/api/partners/alice/start"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(started["running"], true);
+
+    let ch_status: Value = client
+        .get(format!(
+            "http://{server}/api/partners/alice/channels/status"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ch_status["running"], true);
+
+    let qr: Value = client
+        .post(format!(
+            "http://{server}/api/partners/alice/channels/weixin/qr"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let qr_sid = qr["session_id"].as_str().unwrap();
+    let qr_poll: Value = client
+        .get(format!(
+            "http://{server}/api/partners/alice/channels/weixin/qr/{qr_sid}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qr_poll["status"], "pending_scan");
+
+    let onb: Value = client
+        .post(format!(
+            "http://{server}/api/partners/alice/channel-onboarding/start"
+        ))
+        .json(&json!({ "channel": "webhook" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let onb_sid = onb["session_id"].as_str().unwrap();
+    let onb_apply: Value = client
+        .post(format!(
+            "http://{server}/api/partners/alice/channel-onboarding/{onb_sid}/apply"
+        ))
+        .json(&json!({ "url": "https://example.org/hook" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(onb_apply["applied"], true);
+
+    let link: Value = client
+        .post(format!("http://{server}/api/partners/alice/links/code"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let link_key = link["key"].as_str().unwrap();
+    let del_link = client
+        .delete(format!(
+            "http://{server}/api/partners/alice/links/{link_key}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_link.status(), StatusCode::OK);
+
+    let chat_res: Value = client
+        .post(format!("http://{server}/api/partners/alice/chat"))
+        .json(&json!({ "content": "Explain eigenvalues briefly", "session_key": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(chat_res["response"].as_str().unwrap().contains("Alice"));
+
+    let hist: Value = client
+        .get(format!("http://{server}/api/partners/alice/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hist["total"], 2);
+
+    // 3. WS /ws/partners/{partner_id}
+    let (mut pws, _) = connect_async(format!("ws://{server}/ws/partners/alice"))
+        .await
+        .unwrap();
+    let ready = recv_ws_json(&mut pws).await;
+    assert_eq!(ready["type"], "ready");
+    pws.send(TungMsg::Text(
+        json!({ "type": "message", "content": "Hello via WS" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_content = recv_ws_json(&mut pws).await;
+    assert_eq!(ws_content["type"], "content");
+    let ws_done = recv_ws_json(&mut pws).await;
+    assert_eq!(ws_done["type"], "done");
+
+    // 4. Partner Groups full CRUD, messages, whiteboard pins, invocations, retry, summary & WS
+    let grp: Value = client
+        .post(format!("http://{server}/api/partner-groups"))
+        .json(&json!({
+            "name": "Math Panel",
+            "member_ids": ["alice", "bob"],
+            "discussion_mode": "panel_parallel"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gid = grp["id"].as_str().unwrap().to_string();
+
+    let msg: Value = client
+        .post(format!("http://{server}/api/partner-groups/{gid}/messages"))
+        .json(&json!({ "content": "Compare SVD and PCA", "session_key": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msg["replies"].as_array().unwrap().len(), 2);
+    let turn_id = msg["turn_id"].as_str().unwrap().to_string();
+    let ev_id = msg["replies"][0]["event_id"].as_str().unwrap().to_string();
+
+    let pin = client
+        .post(format!(
+            "http://{server}/api/partner-groups/{gid}/whiteboard/pins"
+        ))
+        .json(&json!({ "event_id": ev_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pin.status(), StatusCode::OK);
+
+    let inv: Value = client
+        .post(format!(
+            "http://{server}/api/partner-groups/{gid}/invocations"
+        ))
+        .json(&json!({
+            "session_key": "default",
+            "requester_partner_id": "alice",
+            "target_partner_id": "bob",
+            "question": "Check the rank assumption"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inv_id = inv["id"].as_str().unwrap();
+    let inv_ok: Value = client
+        .post(format!(
+            "http://{server}/api/partner-groups/{gid}/invocations/{inv_id}/approve"
+        ))
+        .json(&json!({ "session_key": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inv_ok["status"], "approved");
+
+    let summary: Value = client
+        .post(format!(
+            "http://{server}/api/partner-groups/{gid}/rounds/{turn_id}/summary"
+        ))
+        .json(&json!({ "session_key": "default", "partner_id": "alice" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!summary["summary"].as_str().unwrap().is_empty());
+
+    let (mut gws, _) = connect_async(format!("ws://{server}/ws/partner-groups/{gid}"))
+        .await
+        .unwrap();
+    let gready = recv_ws_json(&mut gws).await;
+    assert_eq!(gready["type"], "ready");
+    gws.send(TungMsg::Text(
+        json!({ "content": "Follow-up over group WS" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let gdone = recv_ws_json(&mut gws).await;
+    assert_eq!(gdone["type"], "done");
+}
+
+#[tokio::test]
+async fn handles_phase5e_standalone_video_learning_visualizers_file_preview_render_storage_and_voice_stt()
+ {
+    let home = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(home.path());
+    let ws_item_dir = paths
+        .user_root()
+        .join("workspaces")
+        .join("ws_demo")
+        .join("items")
+        .join("item_1");
+    fs::create_dir_all(ws_item_dir.join("render_cache")).unwrap();
+    fs::write(ws_item_dir.join("meta.json"), r#"{"filename":"plot.svg"}"#).unwrap();
+    fs::write(ws_item_dir.join("plot.svg"), b"<svg></svg>").unwrap();
+    fs::write(
+        ws_item_dir.join("render_cache").join("frame0.png"),
+        b"PNGDATA",
+    )
+    .unwrap();
+
+    let server = start_standalone_server(paths).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Video Learning settings, resolve, progress, notes, marks, VTT subtitles
+    let vl_set: Value = client
+        .put(format!("http://{server}/api/settings/video-learning"))
+        .json(&json!({
+            "version": 1,
+            "default_provider": "youtube",
+            "youtube": { "transcript_provider": "youtube_transcript_api" },
+            "invidious": { "api_base_url": "", "public_base_url": "" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vl_set["default_provider"], "youtube");
+
+    let mat: Value = client
+        .post(format!(
+            "http://{server}/api/video-learning/materials/resolve"
+        ))
+        .json(&json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "language": "en" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mat_id = mat["material_id"].as_str().unwrap().to_string();
+    assert_eq!(mat["video_id"], "dQw4w9WgXcQ");
+
+    let prog: Value = client
+        .put(format!(
+            "http://{server}/api/video-learning/materials/{mat_id}/progress"
+        ))
+        .json(&json!({ "time_seconds": 42.5, "duration_seconds": 600.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prog["time_seconds"], 42.5);
+
+    let note: Value = client
+        .post(format!(
+            "http://{server}/api/video-learning/materials/{mat_id}/notes"
+        ))
+        .json(&json!({ "body": "Key derivation at 00:42", "time_seconds": 42.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(note["id"].as_str().is_some());
+
+    let notes_md = client
+        .get(format!(
+            "http://{server}/api/video-learning/materials/{mat_id}/notes.md"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(notes_md.contains("[00:42] Key derivation"));
+
+    let mark: Value = client
+        .post(format!(
+            "http://{server}/api/video-learning/materials/{mat_id}/marks"
+        ))
+        .json(&json!({
+            "kind": "important",
+            "start_seconds": 10.0,
+            "end_seconds": 25.0,
+            "quote": "Core theorem"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mark["kind"], "important");
+
+    let vtt = client
+        .get(format!(
+            "http://{server}/api/video-learning/materials/{mat_id}/subtitles.vtt"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(vtt.starts_with("WEBVTT"));
+
+    // 2. Visualizers bundled install -> disable -> enable -> sandboxed asset -> uninstall
+    let vis_inst: Value = client
+        .post(format!(
+            "http://{server}/api/visualizers/bundled/geogebra-sandbox/install"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vis_inst["status"], "installed");
+
+    let vis_asset = client
+        .get(format!(
+            "http://{server}/api/visualizers/geogebra-sandbox/assets/index.html"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vis_asset.status(), StatusCode::OK);
+    assert!(vis_asset.headers().contains_key("content-security-policy"));
+
+    let vis_del: Value = client
+        .delete(format!("http://{server}/api/visualizers/geogebra-sandbox"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vis_del["status"], "uninstalled");
+
+    // 3. Office File Preview PDF (generate real DOCX via Co-Writer export -> preview as PDF!)
+    let docx_bytes = client
+        .post(format!("http://{server}/api/documents/export/docx"))
+        .json(&json!({ "title": "Physics", "content": "# Relativity\nE = mc^2" }))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let preview_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(docx_bytes.to_vec())
+            .file_name("physics.docx")
+            .mime_str("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            .unwrap(),
+    );
+    let pdf_resp = client
+        .post(format!("http://{server}/api/file-preview/pdf"))
+        .multipart(preview_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_resp.status(), StatusCode::OK);
+    let pdf_bytes = pdf_resp.bytes().await.unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+
+    // 4. Workspace item read & Render Storage fingerprint-protected cleanup
+    let item_get = client
+        .get(format!(
+            "http://{server}/files/workspace-items/ws_demo/item_1"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(item_get.status(), StatusCode::OK);
+    assert_eq!(item_get.text().await.unwrap(), "<svg></svg>");
+
+    let rs_info: Value = client
+        .get(format!(
+            "http://{server}/files/workspace-items/ws_demo/item_1/render-storage"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cache_fp = rs_info["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(rs_info["reclaimable_bytes"], 7);
+
+    let cleaned: Value = client
+        .post(format!(
+            "http://{server}/files/workspace-items/ws_demo/item_1/clean-render-cache"
+        ))
+        .json(&json!({ "fingerprint": cache_fp }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleaned["cleaned"], true);
+    assert_eq!(cleaned["freed_bytes"], 7);
+
+    let fs_info: Value = client
+        .get(format!(
+            "http://{server}/files/workspace-items/ws_demo/item_1/file-storage"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let file_fp = fs_info["fingerprint"].as_str().unwrap().to_string();
+    let removed: Value = client
+        .post(format!(
+            "http://{server}/files/workspace-items/ws_demo/item_1/remove-generated-output"
+        ))
+        .json(&json!({ "fingerprint": file_fp }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed["removed"], true);
+
+    // 5. Voice STT unconfigured guard returns structured 400
+    let stt_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"RIFF....WAVE".to_vec()).file_name("clip.wav"),
+    );
+    let stt_resp = client
+        .post(format!("http://{server}/api/voice/stt"))
+        .multipart(stt_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stt_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn handles_phase5e_standalone_math_animator_video_lesson_capabilities_and_remaining_ws() {
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(dir.path());
+
+    // Mock LLM responding cleanly to math_animator and video_lesson prompts
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            let user_msg = body["messages"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let reply = if user_msg.contains("video lesson") {
+                "Concise explainer of Fourier series.\n\n```tsx\nexport const VideoLesson = () => <div>Fourier</div>;\n```"
+            } else if user_msg.contains("Topic:") {
+                "```python\nfrom manim import *\nclass MathScene(Scene):\n    def construct(self):\n        self.play(Write(Text('Fourier')))\n```"
+            } else {
+                r#"{"concept":"Fourier Series","key_equations":["f(x)=a0+sum(an cos nx)"],"visual_metaphor":"Rotating epicycles"}"#
+            };
+            let events: Vec<Result<Event, Infallible>> = vec![
+                Ok(Event::default().data(
+                    json!({
+                        "choices": [{ "delta": { "content": reply }, "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 20, "total_tokens": 32 }
+                    })
+                    .to_string(),
+                )),
+                Ok(Event::default().data("[DONE]")),
+            ];
+            Sse::new(futures_util::stream::iter(events))
+        }),
+    );
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, llm_app).await;
+    });
+
+    fs::create_dir_all(paths.settings_dir()).unwrap();
+    fs::write(
+        paths.settings_dir().join("model_catalog.json"),
+        json!({
+            "services": {
+                "llm": {
+                    "active_profile_id": "p_mock",
+                    "active_model_id": "m1",
+                    "profiles": [{
+                        "id": "p_mock",
+                        "binding": "openai",
+                        "api_format": "openai",
+                        "base_url": format!("http://{llm_addr}/v1"),
+                        "api_key": "sk-mock",
+                        "models": [{ "id": "m1", "model": "mock-gpt" }]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = start_standalone_server(paths).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 10th Native Capability: `math_animator` over WS /ws
+    let (mut ws1, _) = connect_async(format!("ws://{server}/ws")).await.unwrap();
+    ws1.send(TungMsg::Text(
+        json!({
+            "type": "start_turn",
+            "protocol_version": "2.0",
+            "capability": "math_animator",
+            "content": "Animate Fourier epicycles"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut anim_url = String::new();
+    loop {
+        let ev = recv_ws_json(&mut ws1).await;
+        match ev["type"].as_str() {
+            Some("result") => {
+                anim_url = ev["metadata"]["artifacts"][0]["url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            Some("done") => break,
+            Some("error") | Some("protocol_error") => panic!("math_animator error: {ev}"),
+            _ => {}
+        }
+    }
+    assert!(anim_url.starts_with("/files/outputs/math_animator/"));
+    let anim_page = client
+        .get(format!("http://{server}{anim_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anim_page.status(), StatusCode::OK);
+    assert!(anim_page.text().await.unwrap().contains("MathScene"));
+
+    // 2. 11th Native Capability: `video_lesson` over WS /ws
+    let (mut ws2, _) = connect_async(format!("ws://{server}/ws")).await.unwrap();
+    ws2.send(TungMsg::Text(
+        json!({
+            "type": "start_turn",
+            "protocol_version": "2.0",
+            "capability": "video_lesson",
+            "config": { "skip_tts": true },
+            "content": "Explain Fourier series visually"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut lesson_url = String::new();
+    loop {
+        let ev = recv_ws_json(&mut ws2).await;
+        match ev["type"].as_str() {
+            Some("result") => {
+                lesson_url = ev["metadata"]["artifacts"][0]["url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            Some("done") => break,
+            Some("error") | Some("protocol_error") => panic!("video_lesson error: {ev}"),
+            _ => {}
+        }
+    }
+    assert!(lesson_url.starts_with("/files/outputs/video_lesson/"));
+    let lesson_page = client
+        .get(format!("http://{server}{lesson_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lesson_page.status(), StatusCode::OK);
+    assert!(
+        lesson_page
+            .headers()
+            .contains_key("content-security-policy")
+    );
+
+    // 3. Remaining 3 Native WebSockets: /ws/mastery-paths, /ws/questions/mimic, /ws/questions/generate
+    let (mut mws, _) = connect_async(format!("ws://{server}/ws/mastery-paths"))
+        .await
+        .unwrap();
+    let mconn = recv_ws_json(&mut mws).await;
+    assert_eq!(mconn["type"], "connected");
+
+    for qpath in ["/ws/questions/mimic", "/ws/questions/generate"] {
+        let (mut qws, _) = connect_async(format!("ws://{server}{qpath}"))
+            .await
+            .unwrap();
+        qws.send(TungMsg::Text(
+            json!({ "topic": "Eigenvalues", "count": 1 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let st = recv_ws_json(&mut qws).await;
+        assert_eq!(st["type"], "status");
+        let res = recv_ws_json(&mut qws).await;
+        assert_eq!(res["type"], "result");
+        let comp = recv_ws_json(&mut qws).await;
+        assert_eq!(comp["type"], "complete");
+        assert_eq!(comp["total"], 1);
+    }
 }

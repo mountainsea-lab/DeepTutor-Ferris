@@ -129,6 +129,8 @@ fn check_native_admission_inner(
             | "mastery_path"
             | "audio_overview"
             | "immersive_reading"
+            | "math_animator"
+            | "video_lesson"
     ) {
         return AdmissionDecision::FallbackPython("non_native_capability");
     }

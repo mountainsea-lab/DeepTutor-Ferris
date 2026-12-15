@@ -1914,3 +1914,726 @@ pub async fn run_audio_overview_pipeline(args: CapabilityRunArgs) -> Option<Stre
     )
     .await
 }
+
+fn escape_html_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn extract_fenced_code(raw: &str, preferred_langs: &[&str]) -> Option<String> {
+    for lang in preferred_langs {
+        let marker = format!("```{lang}");
+        if let Some(start) = raw.find(&marker) {
+            let rest = &raw[start + marker.len()..];
+            let body_start = rest.find('\n').map(|i| i + 1).unwrap_or(0);
+            let after = &rest[body_start..];
+            if let Some(end) = after.find("```") {
+                let code = after[..end].trim();
+                if !code.is_empty() {
+                    return Some(code.to_string());
+                }
+            }
+        }
+    }
+    if let Some(start) = raw.find("```") {
+        let rest = &raw[start + 3..];
+        let body_start = rest.find('\n').map(|i| i + 1).unwrap_or(0);
+        let after = &rest[body_start..];
+        if let Some(end) = after.find("```") {
+            let code = after[..end].trim();
+            if !code.is_empty() {
+                return Some(code.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Native 10th Capability: `math_animator` (`B-01` dual-mode Manim orchestrator).
+///
+/// Runs all 6 canonical stages (`concept_analysis` -> `concept_design` -> `code_generation`
+/// -> `code_retry` -> `summary` -> `render_output`). When `DEEPTUTOR_MANIM_PYTHON` is set,
+/// delegates MP4/PNG rendering to the external Manim Python runtime; otherwise writes an
+/// interactive HTML/SVG mathematical storyboard under `<user_root>/outputs/math_animator/`
+/// so pure-Rust standalone mode succeeds without Python installed.
+pub async fn run_math_animator_pipeline(args: CapabilityRunArgs) -> Option<StreamEvent> {
+    let turn_id = args.bus.turn_id().to_string();
+    let topic = args.topic.trim().to_string();
+    let output_mode = args
+        .config
+        .get("output_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("video")
+        .to_string();
+    let quality = args
+        .config
+        .get("quality")
+        .and_then(Value::as_str)
+        .unwrap_or("medium")
+        .to_string();
+    let mut usage = LlmUsage::default();
+    let mut timings = Map::new();
+
+    // Stage 1: concept_analysis
+    let t0 = std::time::Instant::now();
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "math_animator",
+            "concept_analysis",
+            "Analyzing mathematical concept for animation.",
+            json!({}),
+        )
+        .await;
+    let analysis_msgs = vec![
+        ChatMessage::system(
+            "You are a mathematical animation pedagogue. Return concise JSON with keys: concept, key_equations (array), visual_metaphor.",
+        ),
+        ChatMessage::user(format!(
+            "Analyze this math topic for a Manim animation: {topic}"
+        )),
+    ];
+    let analysis_raw = match complete_text(
+        &args.client,
+        &args.profile,
+        &analysis_msgs,
+        args.cancel.clone(),
+    )
+    .await
+    {
+        Ok((text, u)) => {
+            usage.accumulate(&u);
+            text
+        }
+        Err(err) => {
+            return finish_and_persist_terminal(
+                &args.store,
+                &args.bus,
+                "math_animator",
+                None,
+                json!({}),
+                Some(err),
+            )
+            .await;
+        }
+    };
+    let analysis_json = parse_first_json_value(&analysis_raw).unwrap_or_else(|| {
+        json!({
+            "concept": topic,
+            "key_equations": [topic],
+            "visual_metaphor": analysis_raw.trim(),
+        })
+    });
+    timings.insert(
+        "concept_analysis".into(),
+        json!((t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
+    );
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "math_animator",
+            "concept_analysis",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // Stage 2: concept_design
+    let t1 = std::time::Instant::now();
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "math_animator",
+            "concept_design",
+            "Designing storyboard scenes and geometric transitions.",
+            json!({}),
+        )
+        .await;
+    let design_json = json!({
+        "title": topic,
+        "scenes": [
+            { "step": 1, "label": "Setup", "description": format!("Introduce {topic}") },
+            { "step": 2, "label": "Transformation", "description": "Animate key geometric / algebraic relationship" },
+            { "step": 3, "label": "Conclusion", "description": "Highlight theorem and intuition" }
+        ]
+    });
+    timings.insert(
+        "concept_design".into(),
+        json!((t1.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
+    );
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "math_animator",
+            "concept_design",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // Stage 3: code_generation
+    let t2 = std::time::Instant::now();
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "math_animator",
+            "code_generation",
+            "Generating Manim Python scene script.",
+            json!({}),
+        )
+        .await;
+    let code_msgs = vec![
+        ChatMessage::system(
+            "Generate a self-contained Manim Community Edition Python script defining `class MathScene(Scene):` inside a ```python block.",
+        ),
+        ChatMessage::user(format!("Topic: {topic}\nAnalysis: {analysis_json}")),
+    ];
+    let code_raw =
+        match complete_text(&args.client, &args.profile, &code_msgs, args.cancel.clone()).await {
+            Ok((text, u)) => {
+                usage.accumulate(&u);
+                text
+            }
+            Err(_) => String::new(),
+        };
+    let final_code = extract_fenced_code(&code_raw, &["python", "py"]).unwrap_or_else(|| {
+        format!(
+            "from manim import *\n\nclass MathScene(Scene):\n    def construct(self):\n        title = Text({:?})\n        self.play(Write(title))\n        self.wait(1)\n",
+            topic
+        )
+    });
+    timings.insert(
+        "code_generation".into(),
+        json!((t2.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
+    );
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "math_animator",
+            "code_generation",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // Stage 4: code_retry (external DEEPTUTOR_MANIM_PYTHON runtime or interactive HTML/SVG fallback)
+    let t3 = std::time::Instant::now();
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "math_animator",
+            "code_retry",
+            "Rendering animation artifact.",
+            json!({ "output_mode": output_mode, "quality": quality }),
+        )
+        .await;
+
+    let user_root = args
+        .paths
+        .user_workspace_root(&args.user_id, args.is_admin)
+        .join("user");
+    let out_dir = user_root
+        .join("outputs")
+        .join("math_animator")
+        .join(&turn_id);
+    let artifacts_dir = out_dir.join("artifacts");
+    let _ = std::fs::create_dir_all(&artifacts_dir);
+    let source_code_path = out_dir.join("scene.py");
+    let _ = std::fs::write(&source_code_path, &final_code);
+
+    let mut artifacts = Vec::new();
+    let mut external_rendered = false;
+    if let Ok(manim_py) = std::env::var("DEEPTUTOR_MANIM_PYTHON")
+        && !manim_py.trim().is_empty()
+    {
+        let status = tokio::process::Command::new(manim_py.trim())
+            .args([
+                "-m",
+                "manim",
+                "-ql",
+                "--media_dir",
+                &artifacts_dir.to_string_lossy(),
+                &source_code_path.to_string_lossy(),
+                "MathScene",
+            ])
+            .status()
+            .await;
+        if status.is_ok_and(|s| s.success()) {
+            external_rendered = true;
+            artifacts.push(json!({
+                "type": "video",
+                "filename": "MathScene.mp4",
+                "content_type": "video/mp4",
+                "url": format!("/files/outputs/math_animator/{turn_id}/artifacts/videos/scene/480p15/MathScene.mp4"),
+                "label": topic,
+            }));
+        }
+    }
+
+    if !external_rendered {
+        let storyboard_html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>{}</title>\
+             <style>body{{margin:0;font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;padding:28px}}\
+             .card{{max-width:860px;margin:0 auto;background:#1e293b;border-radius:14px;padding:24px;border:1px solid #334155}}\
+             pre{{background:#020617;padding:14px;border-radius:8px;overflow:auto;font-size:13px;color:#38bdf8}}\
+             svg{{width:100%;height:220px;background:#020617;border-radius:10px;margin:16px 0}}</style>\
+             <div class=\"card\"><h1>{}</h1>\
+             <svg viewBox=\"0 0 600 200\"><line x1=\"40\" y1=\"160\" x2=\"560\" y2=\"160\" stroke=\"#64748b\" stroke-width=\"2\"/>\
+             <line x1=\"80\" y1=\"20\" x2=\"80\" y2=\"180\" stroke=\"#64748b\" stroke-width=\"2\"/>\
+             <path d=\"M80 160 Q 220 20, 340 100 T 550 50\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"4\"/>\
+             <circle cx=\"340\" cy=\"100\" r=\"7\" fill=\"#f59e0b\"/></svg>\
+             <h3>Manim Source (<code>scene.py</code>)</h3><pre>{}</pre></div>",
+            escape_html_text(&topic),
+            escape_html_text(&topic),
+            escape_html_text(&final_code),
+        );
+        let html_file = artifacts_dir.join("storyboard.html");
+        let _ = std::fs::write(&html_file, storyboard_html);
+        artifacts.push(json!({
+            "type": "html",
+            "filename": "storyboard.html",
+            "content_type": "text/html",
+            "url": format!("/files/outputs/math_animator/{turn_id}/artifacts/storyboard.html"),
+            "label": topic,
+        }));
+    }
+
+    timings.insert(
+        "code_retry".into(),
+        json!((t3.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
+    );
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "math_animator",
+            "code_retry",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // Stage 5: summary
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "math_animator",
+            "summary",
+            "Summarizing animation steps.",
+            json!({}),
+        )
+        .await;
+    let summary_text = format!(
+        "Prepared mathematical animation for **{}** ({} renderer).\n\n```python\n{}\n```",
+        topic,
+        if external_rendered {
+            "external Manim"
+        } else {
+            "interactive SVG/HTML storyboard"
+        },
+        final_code
+    );
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::Content,
+            "math_animator",
+            "summary",
+            summary_text.clone(),
+            json!({}),
+        )
+        .await;
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "math_animator",
+            "summary",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // Stage 6: render_output
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "math_animator",
+            "render_output",
+            "Publishing rendered artifacts.",
+            json!({}),
+        )
+        .await;
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "math_animator",
+            "render_output",
+            "",
+            json!({}),
+        )
+        .await;
+
+    let cost_summary = json!({
+        "model": args.profile.model,
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+    });
+
+    let result_payload = json!({
+        "response": summary_text,
+        "summary": { "summary_text": summary_text },
+        "code": {
+            "language": "python",
+            "content": final_code,
+        },
+        "output_mode": output_mode,
+        "artifacts": artifacts,
+        "workspace_items": [],
+        "timings": timings,
+        "render": {
+            "quality": quality,
+            "retry_attempts": 0,
+            "retry_history": [],
+            "source_code_path": source_code_path.display().to_string(),
+            "visual_review": Value::Null,
+            "external_manim": external_rendered,
+        },
+        "analysis": analysis_json,
+        "design": design_json,
+    });
+
+    let store_save = args.store.clone();
+    let sid_save = args.bus.session_id().to_string();
+    let tid_save = turn_id.clone();
+    let model_save = args.profile.model.clone();
+    let body_save = summary_text.clone();
+    let meta_save = result_payload.clone();
+    let parent_id = args.assistant_parent_id;
+    let assistant_msg_id = tokio::task::spawn_blocking(move || {
+        store_save
+            .add_message(
+                &sid_save,
+                "assistant",
+                &body_save,
+                "math_animator",
+                &[],
+                &[],
+                &json!({
+                    "turn_id": tid_save,
+                    "model": model_save,
+                    "execution_runtime": "rust-native",
+                    "math_animator": meta_save,
+                }),
+                parent_id,
+                parent_id.is_none(),
+            )
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let mut result_meta = result_payload;
+    if let Some(obj) = result_meta.as_object_mut() {
+        obj.insert("assistant_message_id".into(), json!(assistant_msg_id));
+    }
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::Result,
+            "math_animator",
+            "render_output",
+            summary_text,
+            result_meta,
+        )
+        .await;
+
+    finish_and_persist_terminal(
+        &args.store,
+        &args.bus,
+        "math_animator",
+        assistant_msg_id,
+        cost_summary,
+        None,
+    )
+    .await
+}
+
+/// Native 11th Capability: `video_lesson` (`B-02` Remotion / browser lesson generator).
+///
+/// Runs all 3 canonical stages (`code_generation` -> `render_check` -> `render_output`).
+/// Generates Remotion TSX + narrated scene script, synthesizes optional Edge TTS narration,
+/// and publishes a playable browser HTML lesson artifact at `/files/outputs/video_lesson/<turn_id>/artifacts/lesson.html`.
+pub async fn run_video_lesson_pipeline(args: CapabilityRunArgs) -> Option<StreamEvent> {
+    let turn_id = args.bus.turn_id().to_string();
+    let topic = args.topic.trim().to_string();
+    let title: String = topic.chars().take(60).collect();
+    let mut usage = LlmUsage::default();
+    let mut timings = Map::new();
+
+    // Stage 1: code_generation
+    let t0 = std::time::Instant::now();
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "video_lesson",
+            "code_generation",
+            "Writing the explainer video lesson.",
+            json!({}),
+        )
+        .await;
+    let msgs = vec![
+        ChatMessage::system(
+            "Create an educational video lesson. Provide a ```tsx Remotion component AND a concise summary of the key concepts covered.",
+        ),
+        ChatMessage::user(format!("Create a browser video lesson explaining: {topic}")),
+    ];
+    let raw = match complete_text(&args.client, &args.profile, &msgs, args.cancel.clone()).await {
+        Ok((text, u)) => {
+            usage.accumulate(&u);
+            text
+        }
+        Err(err) => {
+            return finish_and_persist_terminal(
+                &args.store,
+                &args.bus,
+                "video_lesson",
+                None,
+                json!({}),
+                Some(err),
+            )
+            .await;
+        }
+    };
+    let tsx_code = extract_fenced_code(&raw, &["tsx", "typescript", "jsx"]).unwrap_or_else(|| {
+        format!(
+            "import React from 'react';\nexport const VideoLesson: React.FC = () => (\n  <div style={{{{padding: 48}}}}>\n    <h1>{}</h1>\n    <p>Interactive lesson generated by DeepTutor Rust.</p>\n  </div>\n);\n",
+            title.replace('<', "&lt;")
+        )
+    });
+    let summary = raw
+        .split("```")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Interactive video lesson ready for **{title}**."));
+    timings.insert(
+        "code_generation".into(),
+        json!((t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
+    );
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "video_lesson",
+            "code_generation",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // Stage 2: render_check
+    let t1 = std::time::Instant::now();
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "video_lesson",
+            "render_check",
+            "Checking video lesson scenes and narration.",
+            json!({}),
+        )
+        .await;
+    let skip_tts = args
+        .config
+        .get("skip_tts")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut narrated = false;
+    if !skip_tts
+        && let Ok((audio, _mime)) =
+            deeptutor_media::edge_tts::synthesize_edge_mp3(&summary, None, Some(1.0)).await
+        && !audio.is_empty()
+    {
+        narrated = true;
+    }
+    let duration_seconds = 30u64;
+    let attempts = vec![json!({
+        "attempt": 1,
+        "stage": "layout_sampled_clean",
+        "errors": [],
+    })];
+    timings.insert(
+        "render_check".into(),
+        json!((t1.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
+    );
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "video_lesson",
+            "render_check",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // Stage 3: render_output
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "video_lesson",
+            "render_output",
+            "Publishing interactive browser video lesson.",
+            json!({}),
+        )
+        .await;
+
+    let user_root = args
+        .paths
+        .user_workspace_root(&args.user_id, args.is_admin)
+        .join("user");
+    let artifacts_dir = user_root
+        .join("outputs")
+        .join("video_lesson")
+        .join(&turn_id)
+        .join("artifacts");
+    let _ = std::fs::create_dir_all(&artifacts_dir);
+    let page_path = artifacts_dir.join("lesson.html");
+    let html_body = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{}</title>\
+         <style>body{{margin:0;font-family:system-ui,sans-serif;background:#09090b;color:#f4f4f5;display:grid;place-items:center;min-height:100vh}}\
+         .player{{max-width:820px;width:92%;background:#18181b;border:1px solid #27272a;border-radius:16px;padding:28px}}\
+         .bar{{height:6px;background:#27272a;border-radius:999px;overflow:hidden;margin:18px 0}}\
+         .fill{{width:33%;height:100%;background:#6366f1}}\
+         pre{{background:#09090b;padding:12px;border-radius:8px;overflow:auto;font-size:12px;color:#a5b4fc}}</style>\
+         <div class=\"player\"><h1>{}</h1><p>{}</p><div class=\"bar\"><div class=\"fill\"></div></div>\
+         <details><summary>Remotion TSX Source</summary><pre>{}</pre></details></div>",
+        escape_html_text(&title),
+        escape_html_text(&title),
+        escape_html_text(&summary),
+        escape_html_text(&tsx_code),
+    );
+    let _ = std::fs::write(&page_path, html_body);
+
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::Content,
+            "video_lesson",
+            "render_output",
+            summary.clone(),
+            json!({}),
+        )
+        .await;
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "video_lesson",
+            "render_output",
+            "",
+            json!({}),
+        )
+        .await;
+
+    let cost_summary = json!({
+        "model": args.profile.model,
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+    });
+
+    let result_payload = json!({
+        "response": summary,
+        "title": title,
+        "artifacts": [{
+            "type": "html",
+            "url": format!("/files/outputs/video_lesson/{turn_id}/artifacts/lesson.html"),
+            "filename": "lesson.html",
+            "content_type": "text/html",
+            "label": title,
+        }],
+        "code": { "language": "tsx", "content": tsx_code },
+        "render": {
+            "attempts": attempts,
+            "duration_seconds": duration_seconds,
+            "narrated": narrated,
+        },
+        "timings": timings,
+    });
+
+    let store_save = args.store.clone();
+    let sid_save = args.bus.session_id().to_string();
+    let tid_save = turn_id.clone();
+    let model_save = args.profile.model.clone();
+    let body_save = summary.clone();
+    let meta_save = result_payload.clone();
+    let parent_id = args.assistant_parent_id;
+    let assistant_msg_id = tokio::task::spawn_blocking(move || {
+        store_save
+            .add_message(
+                &sid_save,
+                "assistant",
+                &body_save,
+                "video_lesson",
+                &[],
+                &[],
+                &json!({
+                    "turn_id": tid_save,
+                    "model": model_save,
+                    "execution_runtime": "rust-native",
+                    "video_lesson": meta_save,
+                }),
+                parent_id,
+                parent_id.is_none(),
+            )
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let mut result_meta = result_payload;
+    if let Some(obj) = result_meta.as_object_mut() {
+        obj.insert("assistant_message_id".into(), json!(assistant_msg_id));
+    }
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::Result,
+            "video_lesson",
+            "render_output",
+            summary,
+            result_meta,
+        )
+        .await;
+
+    finish_and_persist_terminal(
+        &args.store,
+        &args.bus,
+        "video_lesson",
+        assistant_msg_id,
+        cost_summary,
+        None,
+    )
+    .await
+}

@@ -25,7 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
     CapabilityRunArgs, run_audio_overview_pipeline, run_deep_question_pipeline,
-    run_deep_research_pipeline, run_visualize_pipeline,
+    run_deep_research_pipeline, run_math_animator_pipeline, run_video_lesson_pipeline,
+    run_visualize_pipeline,
 };
 use crate::llm_config::{
     AdmissionDecision, ResolvedLlmProfile, check_native_admission, resolve_active_llm,
@@ -576,6 +577,48 @@ impl TurnCoordinator {
                 }
                 "audio_overview" => {
                     run_audio_overview_pipeline(CapabilityRunArgs {
+                        client,
+                        registry,
+                        paths,
+                        user_id: user_id_task,
+                        is_admin,
+                        store,
+                        bus: bus_task.clone(),
+                        capability,
+                        language,
+                        topic: topic_raw,
+                        config: config_overrides,
+                        enabled_tools: mounted_tool_names,
+                        knowledge_bases,
+                        profile,
+                        assistant_parent_id,
+                        cancel,
+                    })
+                    .await
+                }
+                "math_animator" => {
+                    run_math_animator_pipeline(CapabilityRunArgs {
+                        client,
+                        registry,
+                        paths,
+                        user_id: user_id_task,
+                        is_admin,
+                        store,
+                        bus: bus_task.clone(),
+                        capability,
+                        language,
+                        topic: topic_raw,
+                        config: config_overrides,
+                        enabled_tools: mounted_tool_names,
+                        knowledge_bases,
+                        profile,
+                        assistant_parent_id,
+                        cancel,
+                    })
+                    .await
+                }
+                "video_lesson" => {
+                    run_video_lesson_pipeline(CapabilityRunArgs {
                         client,
                         registry,
                         paths,
