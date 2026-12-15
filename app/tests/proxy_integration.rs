@@ -532,10 +532,31 @@ async fn exposes_front_door_status_and_dual_mode_boundaries() {
         .await
         .unwrap();
     assert_eq!(status["service"], "deeptutor-server");
-    assert_eq!(status["phase"], "phase-5a-foundation-files-users-probes");
+    assert_eq!(status["phase"], "phase-5b-mastery-practice-quiz-audio");
     assert_eq!(status["mode"], "external_upstream");
     assert_eq!(status["permanent_boundaries"], 4);
     assert_eq!(status["replaceable_modules"], 15);
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/mastery-paths/topics")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/question-notebook/practice/questions/{entry_id}/review")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "WS /ws/questions/judge")
+    );
     assert!(
         status["native_routes"]
             .as_array()
@@ -5919,4 +5940,890 @@ async fn handles_phase5a_standalone_auth_profile_avatar_users_and_multi_user_gra
         .await
         .unwrap();
     assert_eq!(batch_del["deleted_count"], 2);
+}
+
+async fn start_standalone_server(paths: RuntimePaths) -> SocketAddr {
+    let app = build_app_with_paths(Original::standalone_rust(), paths);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn handles_phase5b_standalone_mastery_topics_strategies_map_board_override_and_redo() {
+    let dir = tempdir().unwrap();
+    let server = start_standalone_server(RuntimePaths::with_home(dir.path())).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Draft a topic outline
+    let draft: Value = client
+        .post(format!("http://{server}/api/mastery-paths/topics/draft"))
+        .json(&json!({
+            "name": "Eigenvalues and SVD",
+            "goal": "Master Eigenvalues and Singular Value Decomposition"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft["draft"]["name"], "Eigenvalues and SVD");
+    assert!(!draft["draft"]["modules"].as_array().unwrap().is_empty());
+
+    // 2. Create a topic with initial modules & sources
+    let created: Value = client
+        .post(format!("http://{server}/api/mastery-paths/topics"))
+        .json(&json!({
+            "name": "Linear Algebra Mastery",
+            "goal": "Understand eigenvalues and SVD deeply",
+            "description": "Core matrix decompositions",
+            "emoji": "📐",
+            "modules": [{
+                "id": "m1",
+                "name": "Spectral Theory",
+                "knowledge_points": [
+                    { "id": "kp_eig", "name": "Eigenvalues & Eigenvectors", "status": "new", "mastery": 0.0 },
+                    { "id": "kp_svd", "name": "Singular Value Decomposition", "status": "new", "mastery": 0.0 }
+                ]
+            }],
+            "sources": [{ "kind": "kb", "source_id": "src_1", "external_id": "linalg_kb", "label": "Linear Algebra Notes" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let path_id = created["topic"]["path_id"].as_str().unwrap().to_string();
+    assert_eq!(created["topic"]["revision"], 1);
+
+    // 3. Get topic & update sources
+    let fetched: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/topics/{path_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["topic"]["name"], "Linear Algebra Mastery");
+    assert_eq!(fetched["topic"]["sources"].as_array().unwrap().len(), 1);
+
+    let updated_sources: Value = client
+        .put(format!("http://{server}/api/mastery-paths/topics/{path_id}/sources"))
+        .json(&json!({
+            "sources": [
+                { "kind": "kb", "source_id": "src_1", "external_id": "linalg_kb", "label": "Linear Algebra Notes" },
+                { "kind": "url", "source_id": "src_2", "external_id": "https://example.edu/svd", "label": "SVD Lecture" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_sources["sources"].as_array().unwrap().len(), 2);
+
+    // 4. Review settings GET + PUT
+    let rs_get: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/topics/{path_id}/review-settings"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rs_get["review_settings"]["enabled"], true);
+
+    let rs_put: Value = client
+        .put(format!(
+            "http://{server}/api/mastery-paths/topics/{path_id}/review-settings"
+        ))
+        .json(&json!({ "enabled": true, "daily_limit": 15, "strategy_id": "balanced" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rs_put["review_settings"]["daily_limit"], 15);
+
+    // 5. Review strategies CRUD + 403 built-in guard + duplicate + bind
+    let strat_list: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/review-strategies"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(strat_list["strategies"].as_array().unwrap().len() >= 4);
+
+    let builtin_del = client
+        .delete(format!(
+            "http://{server}/api/mastery-paths/review-strategies/balanced"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(builtin_del.status(), StatusCode::FORBIDDEN);
+
+    let custom_strat: Value = client
+        .post(format!(
+            "http://{server}/api/mastery-paths/review-strategies"
+        ))
+        .json(&json!({
+            "name": "Exam Sprint",
+            "description": "Tight review intervals before finals",
+            "desired_retention": 0.92,
+            "intervals": [1.0, 2.0, 4.0, 7.0]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let strat_id = custom_strat["template_id"].as_str().unwrap().to_string();
+
+    let strat_dup: Value = client
+        .post(format!(
+            "http://{server}/api/mastery-paths/review-strategies/{strat_id}/duplicate"
+        ))
+        .json(&json!({ "name": "Exam Sprint Copy" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dup_id = strat_dup["template_id"].as_str().unwrap().to_string();
+    assert_ne!(dup_id, strat_id);
+
+    let bind_resp: Value = client
+        .put(format!(
+            "http://{server}/api/mastery-paths/topics/{path_id}/review-strategy"
+        ))
+        .json(&json!({ "template_id": strat_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bind_resp["review_strategy"]["template_id"], strat_id);
+
+    let del_dup = client
+        .delete(format!(
+            "http://{server}/api/mastery-paths/review-strategies/{dup_id}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_dup.status(), StatusCode::OK);
+
+    // 6. Map, Board, Objective detail & Override
+    let board_before: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}/board"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board_before["modules"][0]["total"], 2);
+    assert_eq!(board_before["modules"][0]["mastered"], 0);
+
+    let override_resp: Value = client
+        .post(format!(
+            "http://{server}/api/mastery-paths/topics/{path_id}/objectives/kp_eig/override"
+        ))
+        .json(&json!({ "status": "mastered", "mastery": 1.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(override_resp["knowledge_point_id"], "kp_eig");
+    assert_eq!(override_resp["map"]["mastered"], 1);
+
+    let board_after: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}/board"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board_after["modules"][0]["mastered"], 1);
+
+    let obj_detail: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}/objectives/kp_eig"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(obj_detail["objective"]["status"], "mastered");
+
+    // 7. Sessions mode, ask-hint, events, patch, skip-question, redo, delete
+    let mode_resp: Value = client
+        .put(format!(
+            "http://{server}/api/mastery-paths/topics/{path_id}/sessions/sess_m1/mode"
+        ))
+        .json(&json!({ "mode": "quiz" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mode_resp["mode"], "quiz");
+
+    let sessions_list: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/topics/{path_id}/sessions"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sessions_list["sessions"].as_array().unwrap().len(), 1);
+
+    let hint: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/topics/{path_id}/ask-hint"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        hint["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Singular Value Decomposition")
+    );
+
+    let events: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}/events"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(events["events"].as_array().unwrap().len() >= 3);
+
+    let patched: Value = client
+        .patch(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}"
+        ))
+        .json(&json!({ "goal": "Updated SVD goal" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["progress"]["goal"], "Updated SVD goal");
+
+    let skipped: Value = client
+        .post(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}/skip-question"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(skipped["skipped"], true);
+
+    let redone: Value = client
+        .post(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}/redo"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(redone["book_id"], path_id);
+
+    let board_redone: Value = client
+        .get(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}/board"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board_redone["modules"][0]["mastered"], 0);
+
+    let del_path: Value = client
+        .delete(format!(
+            "http://{server}/api/mastery-paths/progress/{path_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_path["deleted"], true);
+}
+
+#[tokio::test]
+async fn handles_phase5b_standalone_practice_sm2_review_idempotency_conflict_and_csv_import() {
+    let dir = tempdir().unwrap();
+    let server = start_standalone_server(RuntimePaths::with_home(dir.path())).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Download CSV template
+    let tpl_resp = client
+        .get(format!(
+            "http://{server}/api/question-notebook/practice/import/template"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tpl_resp.status(), StatusCode::OK);
+    let tpl_text = tpl_resp.text().await.unwrap();
+    assert!(tpl_text.contains("question,question_type"));
+
+    // 2. Preview CSV upload via multipart
+    let csv_body = "question,question_type,A,B,C,D,correct_answer,explanation,tags,user_answer\n\
+\"What is the derivative of sin(x)?\",single_choice,cos(x),-cos(x),sin(x),-sin(x),A,\"d/dx sin(x) = cos(x)\",Calculus,\"\"\n\
+\"Compute det([[2,0],[0,3]])\",short_answer,,,,,6,\"Product of diagonal entries\",LinearAlgebra,\"\"\n";
+    let form = reqwest::multipart::Form::new()
+        .text("target", "practice")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(csv_body.as_bytes().to_vec())
+                .file_name("quiz.csv")
+                .mime_str("text/csv")
+                .unwrap(),
+        );
+    let preview: Value = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/import/preview"
+        ))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = preview["token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 32);
+    assert_eq!(preview["valid_count"], 2);
+
+    // 3. Commit import (+ verify idempotent re-commit)
+    let commit1: Value = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/import/commit"
+        ))
+        .json(&json!({ "token": token }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(commit1["imported"], 2);
+    let entry_id = commit1["entry_ids"][0].as_i64().unwrap();
+
+    let commit2: Value = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/import/commit"
+        ))
+        .json(&json!({ "token": token }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(commit2, commit1);
+
+    // 4. Summary, Queue, Analytics (+ 422 guard for invalid days)
+    let summary: Value = client
+        .get(format!(
+            "http://{server}/api/question-notebook/practice/summary?timezone=UTC"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["total"], 2);
+    assert_eq!(summary["due"], 2);
+
+    let queue: Value = client
+        .get(format!(
+            "http://{server}/api/question-notebook/practice/queue?limit=10"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queue.as_array().unwrap().len(), 2);
+
+    let bad_days = client
+        .get(format!(
+            "http://{server}/api/question-notebook/practice/analytics?days=14"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_days.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let analytics: Value = client
+        .get(format!(
+            "http://{server}/api/question-notebook/practice/analytics?days=30"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(analytics["days"], 30);
+
+    // 5. Question detail & exact answer check
+    let detail: Value = client
+        .get(format!(
+            "http://{server}/api/question-notebook/practice/questions/{entry_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["state"]["version"], 0);
+
+    let check_ok: Value = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/questions/{entry_id}/check"
+        ))
+        .json(&json!({ "answer": "A" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(check_ok["correct"], true);
+
+    let check_bad: Value = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/questions/{entry_id}/check"
+        ))
+        .json(&json!({ "answer": "B" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(check_bad["correct"], false);
+
+    // 6. SM-2 Review: good -> idempotent replay -> stale version 409 -> again (mistake + lapse)
+    let rev1: Value = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/questions/{entry_id}/review"
+        ))
+        .json(&json!({
+            "answer": "A",
+            "self_report": false,
+            "request_id": "req_phase5b_review_0001",
+            "version": 0,
+            "rating": "good"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev1["correct"], true);
+    assert_eq!(rev1["state"]["version"], 1);
+    assert_eq!(rev1["state"]["streak"], 1);
+    assert_eq!(rev1["state"]["interval_days"], 3.0);
+
+    let rev1_replay: Value = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/questions/{entry_id}/review"
+        ))
+        .json(&json!({
+            "answer": "A",
+            "self_report": false,
+            "request_id": "req_phase5b_review_0001",
+            "version": 0,
+            "rating": "good"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev1_replay, rev1);
+
+    let stale_conflict = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/questions/{entry_id}/review"
+        ))
+        .json(&json!({
+            "answer": "A",
+            "self_report": false,
+            "request_id": "req_phase5b_review_0002",
+            "version": 0,
+            "rating": "good"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_conflict.status(), StatusCode::CONFLICT);
+
+    let rev2_again: Value = client
+        .post(format!(
+            "http://{server}/api/question-notebook/practice/questions/{entry_id}/review"
+        ))
+        .json(&json!({
+            "answer": "B",
+            "self_report": false,
+            "request_id": "req_phase5b_review_0003",
+            "version": 1,
+            "rating": "again"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev2_again["state"]["version"], 2);
+    assert_eq!(rev2_again["state"]["streak"], 0);
+    assert_eq!(rev2_again["state"]["lapses"], 1);
+    assert_eq!(rev2_again["state"]["is_mistake"], true);
+}
+
+#[tokio::test]
+async fn handles_phase5b_standalone_quiz_judge_ws_mastery_turn_and_audio_overview_ws() {
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(dir.path());
+
+    // Mock OpenAI-compatible SSE LLM that dispatches by system prompt content.
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            let sys = body["messages"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let events: Vec<Result<Event, Infallible>> = if sys.contains("<verdict>") {
+                // Quiz Judge streaming with split `<ver` + `dict>` tag
+                vec![
+                    Ok(Event::default().data(
+                        r#"{"choices":[{"delta":{"content":"✅ Correct! Clean derivative.<ver"}}]}"#,
+                    )),
+                    Ok(Event::default().data(
+                        r#"{"choices":[{"delta":{"content":"dict>{\"result\":\"correct\",\"confidence\":0.95,\"feedback\":\"Exact match!\",\"steps\":[{\"label\":\"Derivative rule\",\"ok\":true,\"comment\":\"cos(x) is right\"}]}</verdict>"},"finish_reason":"stop"}]}"#,
+                    )),
+                    Ok(Event::default().data("[DONE]")),
+                ]
+            } else if sys.contains("<mastery_context>") {
+                let has_topic = sys.contains("Fourier Mastery");
+                let reply = if has_topic {
+                    "Let us start with Fourier Series intuition from your mastery path!"
+                } else {
+                    "Missing mastery context"
+                };
+                vec![
+                    Ok(Event::default().data(format!(
+                        r#"{{"choices":[{{"delta":{{"content":"{reply}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":20,"completion_tokens":12,"total_tokens":32}}}}"#
+                    ))),
+                    Ok(Event::default().data("[DONE]")),
+                ]
+            } else if sys.contains("podcast scriptwriter") {
+                let script = json!({
+                    "title": "Fourier Transform Overview",
+                    "segments": [
+                        { "speaker": "host", "text": "Welcome to our deep dive on Fourier transforms." },
+                        { "speaker": "expert", "text": "A Fourier transform decomposes signals into sinusoids." }
+                    ]
+                })
+                .to_string();
+                let payload = json!({
+                    "choices": [{ "delta": { "content": script }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 30, "completion_tokens": 25, "total_tokens": 55 }
+                })
+                .to_string();
+                vec![
+                    Ok(Event::default().data(payload)),
+                    Ok(Event::default().data("[DONE]")),
+                ]
+            } else {
+                vec![
+                    Ok(Event::default().data(
+                        r#"{"choices":[{"delta":{"content":"Default reply"},"finish_reason":"stop"}]}"#,
+                    )),
+                    Ok(Event::default().data("[DONE]")),
+                ]
+            };
+            Sse::new(futures_util::stream::iter(events))
+        }),
+    );
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, llm_app).await;
+    });
+
+    std::fs::create_dir_all(paths.settings_dir()).unwrap();
+    std::fs::write(
+        paths.settings_dir().join("model_catalog.json"),
+        json!({
+            "services": {
+                "llm": {
+                    "active_profile_id": "p_5b",
+                    "active_model_id": "m_5b",
+                    "profiles": [{
+                        "id": "p_5b",
+                        "binding": "openai",
+                        "api_format": "openai",
+                        "base_url": format!("http://{llm_addr}/v1"),
+                        "api_key": "sk-mock",
+                        "models": [{ "id": "m_5b", "model": "mock-5b" }]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Seed a local KB with a markdown document for audio_overview RAG retrieval
+    let kb_raw_dir = paths
+        .knowledge_bases_dir_for_user("local-admin", true)
+        .join("signals_kb")
+        .join("raw");
+    std::fs::create_dir_all(&kb_raw_dir).unwrap();
+    std::fs::write(
+        kb_raw_dir.join("fourier.md"),
+        "# Fourier Transform\nThe Fourier transform decomposes time-domain signals into frequency components.\n",
+    )
+    .unwrap();
+
+    let server = start_standalone_server(paths).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Create a mastery topic first so mastery_path WS turn injects `<mastery_context>`
+    let topic: Value = client
+        .post(format!("http://{server}/api/mastery-paths/topics"))
+        .json(&json!({
+            "name": "Fourier Mastery",
+            "goal": "Understand frequency domain transforms",
+            "modules": [{
+                "id": "m1",
+                "name": "Core Transforms",
+                "knowledge_points": [
+                    { "id": "kp1", "name": "Fourier Series", "status": "new", "mastery": 0.0 }
+                ]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let path_id = topic["topic"]["path_id"].as_str().unwrap().to_string();
+
+    // 1. Test WS /ws/questions/judge
+    let (mut judge_ws, _) = connect_async(format!("ws://{server}/ws/questions/judge"))
+        .await
+        .unwrap();
+    judge_ws
+        .send(TungMsg::Text(
+            json!({
+                "question": "What is the derivative of sin(x)?",
+                "question_type": "short_answer",
+                "correct_answer": "cos(x)",
+                "explanation": "Basic trigonometric derivative",
+                "user_answer": "cos(x)",
+                "language": "en"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_started = false;
+    let mut judge_prose = String::new();
+    let mut judge_verdict: Option<Value> = None;
+    let mut saw_done = false;
+    while let Some(Ok(TungMsg::Text(txt))) = judge_ws.next().await {
+        let frame: Value = serde_json::from_str(txt.as_str()).unwrap();
+        match frame["type"].as_str() {
+            Some("started") => saw_started = true,
+            Some("text") => judge_prose.push_str(frame["content"].as_str().unwrap_or("")),
+            Some("verdict") => judge_verdict = Some(frame["verdict"].clone()),
+            Some("done") => {
+                saw_done = true;
+                break;
+            }
+            Some("error") => panic!("unexpected quiz judge error: {frame}"),
+            _ => {}
+        }
+    }
+    assert!(saw_started);
+    assert!(saw_done);
+    assert!(!judge_prose.contains("<verdict>"));
+    assert!(judge_prose.contains("Correct!"));
+    let v = judge_verdict.expect("verdict frame");
+    assert_eq!(v["result"], "correct");
+    assert_eq!(v["final"], true);
+    assert_eq!(v["is_correct"], true);
+    assert_eq!(v["steps"].as_array().unwrap().len(), 1);
+
+    // 2. Test WS /ws mastery_path Guided Learning turn with <mastery_context> injection
+    let (mut ws, _) = connect_async(format!("ws://{server}/ws")).await.unwrap();
+    ws.send(TungMsg::Text(
+        json!({
+            "type": "start_turn",
+            "protocol_version": "2.0",
+            "capability": "mastery_path",
+            "workspace_mode": "mastery",
+            "mastery_path_id": path_id,
+            "content": "Let's start my next objective!"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut mastery_reply = String::new();
+    loop {
+        let ev = recv_ws_json(&mut ws).await;
+        match ev["type"].as_str() {
+            Some("content") => mastery_reply.push_str(ev["content"].as_str().unwrap_or("")),
+            Some("done") => break,
+            Some("error") | Some("protocol_error") => {
+                panic!("unexpected mastery_path error: {ev}")
+            }
+            _ => {}
+        }
+    }
+    assert!(mastery_reply.contains("Fourier Series intuition"));
+
+    // 3. Test WS /ws audio_overview 4-stage pipeline + verify output MP3 & MD delivery
+    ws.send(TungMsg::Text(
+        json!({
+            "type": "start_turn",
+            "protocol_version": "2.0",
+            "capability": "audio_overview",
+            "knowledge_bases": ["signals_kb"],
+            "config": { "mock_tts": true },
+            "content": "Create a podcast overview of Fourier Transform"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut stages_seen: Vec<String> = Vec::new();
+    let mut audio_result: Option<Value> = None;
+    loop {
+        let ev = recv_ws_json(&mut ws).await;
+        match ev["type"].as_str() {
+            Some("stage_start") => {
+                if let Some(st) = ev["stage"].as_str() {
+                    stages_seen.push(st.to_string());
+                }
+            }
+            Some("result") => audio_result = Some(ev["metadata"].clone()),
+            Some("done") => break,
+            Some("error") | Some("protocol_error") => {
+                panic!("unexpected audio_overview error: {ev}")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stages_seen,
+        vec![
+            "retrieving",
+            "script_writing",
+            "voice_generation",
+            "publishing"
+        ]
+    );
+    let meta = audio_result.expect("audio_overview result metadata");
+    let audio_url = meta["audio_url"].as_str().unwrap();
+    let transcript_url = meta["transcript_url"].as_str().unwrap();
+    assert!(audio_url.starts_with("/files/outputs/audio_overview/"));
+    assert!(transcript_url.starts_with("/files/outputs/audio_overview/"));
+
+    let mp3_resp = client
+        .get(format!("http://{server}{audio_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mp3_resp.status(), StatusCode::OK);
+    assert_eq!(
+        mp3_resp.headers().get("content-type").unwrap(),
+        "audio/mpeg"
+    );
+    assert!(mp3_resp.bytes().await.unwrap().starts_with(b"ID3"));
+
+    let md_resp = client
+        .get(format!("http://{server}{transcript_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(md_resp.status(), StatusCode::OK);
+    let md_text = md_resp.text().await.unwrap();
+    assert!(md_text.contains("Fourier Transform Overview"));
+    assert!(md_text.contains("**Host:**"));
+    assert!(md_text.contains("**Expert:**"));
 }

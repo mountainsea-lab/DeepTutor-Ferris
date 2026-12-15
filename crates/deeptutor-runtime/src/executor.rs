@@ -17,14 +17,15 @@ use std::sync::Arc;
 
 use deeptutor_config::RuntimePaths;
 use deeptutor_store::{SqliteSessionStore, db_path_for_user};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
-    CapabilityRunArgs, run_deep_question_pipeline, run_deep_research_pipeline,
-    run_visualize_pipeline,
+    CapabilityRunArgs, run_audio_overview_pipeline, run_deep_question_pipeline,
+    run_deep_research_pipeline, run_visualize_pipeline,
 };
 use crate::llm_config::{
     AdmissionDecision, ResolvedLlmProfile, check_native_admission, resolve_active_llm,
@@ -57,6 +58,11 @@ const DEEP_SOLVE_SYSTEM_PROMPT: &str = "You are DeepTutor in Deep Solve mode (`d
      Work through each step systematically (using `reason` or other available tools when helpful), \
      calling `solve_finish_step` after completing each step. If an approach fails, call `solve_replan`. \
      After all steps complete, present a clean, verified final solution in the user's language.";
+
+const MASTERY_PATH_SYSTEM_PROMPT: &str = "You are DeepTutor in Guided Mastery Learning mode (`mastery_path`). \
+     Guide the learner interactively through their mastery path objectives one concept at a time: \
+     explain concisely with clear intuition, check understanding with focused questions, adapt to their progress, \
+     and summarize key takeaways in the user's language.";
 
 const TRUNCATED_TOOL_CALL_NOTICE: &str = "Model output was truncated. No tools in this batch were executed; retry with complete arguments.";
 
@@ -229,13 +235,32 @@ impl TurnCoordinator {
             }
         }
         let memory_snippet = load_memory_prompt_snippet(&paths, &user_id, is_admin);
-        if !memory_snippet.is_empty() && matches!(capability.as_str(), "chat" | "deep_solve") {
+        if !memory_snippet.is_empty()
+            && matches!(capability.as_str(), "chat" | "deep_solve" | "mastery_path")
+        {
             for mem_tool in ["read_memory", "write_memory"] {
                 if !mounted_tool_names.iter().any(|t| t == mem_tool) {
                     mounted_tool_names.push(mem_tool.to_string());
                 }
             }
         }
+        let mastery_path_id = payload
+            .mastery_path_id
+            .as_deref()
+            .or_else(|| {
+                payload
+                    .config
+                    .get("mastery_path_id")
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mastery_snippet = if capability == "mastery_path" || mastery_path_id.is_some() {
+            load_mastery_context_snippet(&paths, &user_id, is_admin, mastery_path_id.as_deref())
+        } else {
+            String::new()
+        };
         let knowledge_bases: Vec<String> = payload
             .knowledge_bases
             .iter()
@@ -282,6 +307,7 @@ impl TurnCoordinator {
         let has_explicit_parent = payload.parent_message_id.is_some();
         let cap_db = capability.clone();
         let tools_for_prefs = payload.tools.clone();
+        let mastery_path_id_for_prefs = mastery_path_id.clone();
 
         let (store, session_id, turn_id, assistant_parent_id, history) =
             tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -310,6 +336,9 @@ impl TurnCoordinator {
                 pref_updates.insert("capability".to_string(), json!(cap_db));
                 if let Some(ref ts) = tools_for_prefs {
                     pref_updates.insert("tools".to_string(), json!(ts));
+                }
+                if let Some(ref mp_id) = mastery_path_id_for_prefs {
+                    pref_updates.insert("mastery_path_id".to_string(), json!(mp_id));
                 }
                 let _ = store.update_session_preferences(&sid, &pref_updates, false);
 
@@ -353,9 +382,15 @@ impl TurnCoordinator {
                 let base_sys = match cap_db.as_str() {
                     "ask_questions" => ASK_QUESTIONS_SYSTEM_PROMPT,
                     "deep_solve" => DEEP_SOLVE_SYSTEM_PROMPT,
+                    "mastery_path" => MASTERY_PATH_SYSTEM_PROMPT,
                     _ => DEFAULT_SYSTEM_PROMPT,
                 };
                 let mut full_sys = base_sys.to_string();
+                if !mastery_snippet.is_empty() {
+                    full_sys.push_str(&format!(
+                        "\n\n<mastery_context>\n{mastery_snippet}\n</mastery_context>"
+                    ));
+                }
                 if !memory_snippet.is_empty() {
                     full_sys.push_str(&format!("\n\n<user_memory>\n{memory_snippet}\n</user_memory>"));
                 }
@@ -450,6 +485,7 @@ impl TurnCoordinator {
                         topic: topic_raw,
                         config: config_overrides,
                         enabled_tools: mounted_tool_names,
+                        knowledge_bases,
                         profile,
                         assistant_parent_id,
                         cancel,
@@ -470,6 +506,7 @@ impl TurnCoordinator {
                         topic: topic_raw,
                         config: config_overrides,
                         enabled_tools: mounted_tool_names,
+                        knowledge_bases,
                         profile,
                         assistant_parent_id,
                         cancel,
@@ -490,6 +527,28 @@ impl TurnCoordinator {
                         topic: topic_raw,
                         config: config_overrides,
                         enabled_tools: mounted_tool_names,
+                        knowledge_bases,
+                        profile,
+                        assistant_parent_id,
+                        cancel,
+                    })
+                    .await
+                }
+                "audio_overview" => {
+                    run_audio_overview_pipeline(CapabilityRunArgs {
+                        client,
+                        registry,
+                        paths,
+                        user_id: user_id_task,
+                        is_admin,
+                        store,
+                        bus: bus_task.clone(),
+                        capability,
+                        language,
+                        topic: topic_raw,
+                        config: config_overrides,
+                        enabled_tools: mounted_tool_names,
+                        knowledge_bases,
                         profile,
                         assistant_parent_id,
                         cancel,
@@ -642,6 +701,15 @@ impl TurnCoordinator {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             llm_selection,
+            mastery_path_id: overrides
+                .get("mastery_path_id")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    prefs
+                        .and_then(|p| p.get("mastery_path_id"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_owned),
             attachments: last_user.attachments.clone(),
             parent_message_id: Some(json!(last_user.id)),
             persist_user_message: false,
@@ -1399,6 +1467,113 @@ fn auto_title(content: &str) -> String {
     } else {
         first_line.chars().take(60).collect()
     }
+}
+
+/// Load a compact ground-truth mastery path snippet from `mastery.sqlite3` so
+/// Guided Learning (`mastery_path`) turns know the topic name, goal, module
+/// objectives, and next unmastered knowledge point.
+fn load_mastery_context_snippet(
+    paths: &RuntimePaths,
+    user_id: &str,
+    is_admin: bool,
+    path_id: Option<&str>,
+) -> String {
+    let Some(pid) = path_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let db_path = paths
+        .mastery_dir_for_user(user_id, is_admin)
+        .join("mastery.sqlite3");
+    if !db_path.is_file() {
+        return format!("Mastery path ID: {pid}");
+    }
+    let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return format!("Mastery path ID: {pid}");
+    };
+    let state_raw: Option<String> = conn
+        .query_row(
+            "SELECT state_json FROM mastery_paths WHERE path_id = ?1",
+            params![pid],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let meta: Option<(String, String)> = conn
+        .query_row(
+            "SELECT goal, description FROM mastery_topic_meta WHERE path_id = ?1",
+            params![pid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    let state: Value = state_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| json!({}));
+
+    let mut lines = Vec::new();
+    let name = state
+        .get("book_title")
+        .or_else(|| state.get("topic_name"))
+        .or_else(|| state.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(pid);
+    lines.push(format!("Topic: {name} (id={pid})"));
+    if let Some((goal, desc)) = meta {
+        if !goal.trim().is_empty() {
+            lines.push(format!("Goal: {}", goal.trim()));
+        }
+        if !desc.trim().is_empty() {
+            lines.push(format!("Description: {}", desc.trim()));
+        }
+    }
+
+    if let Some(modules) = state.get("modules").and_then(Value::as_array) {
+        let mut total_kps = 0usize;
+        let mut mastered_kps = 0usize;
+        let mut next_kp: Option<String> = None;
+        let mut outline = Vec::new();
+        for m in modules {
+            let m_name = m
+                .get("name")
+                .or_else(|| m.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("Module");
+            let mut kp_summaries = Vec::new();
+            if let Some(kps) = m.get("knowledge_points").and_then(Value::as_array) {
+                for kp in kps {
+                    total_kps += 1;
+                    let kp_name = kp
+                        .get("name")
+                        .or_else(|| kp.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Objective");
+                    let status = kp.get("status").and_then(Value::as_str).unwrap_or("new");
+                    if status == "mastered" {
+                        mastered_kps += 1;
+                    } else if next_kp.is_none() {
+                        next_kp = Some(format!("{m_name} -> {kp_name} ({status})"));
+                    }
+                    kp_summaries.push(format!("{kp_name} [{status}]"));
+                }
+            }
+            outline.push(format!("- {m_name}: {}", kp_summaries.join(", ")));
+        }
+        lines.push(format!("Progress: {mastered_kps}/{total_kps} mastered"));
+        if let Some(next) = next_kp {
+            lines.push(format!("Next recommended objective: {next}"));
+        }
+        if !outline.is_empty() {
+            lines.push("Curriculum map:".to_string());
+            lines.extend(outline.into_iter().take(12));
+        }
+    }
+
+    lines.join("\n").chars().take(1800).collect()
 }
 
 #[cfg(test)]

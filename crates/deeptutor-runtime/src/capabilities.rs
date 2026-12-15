@@ -30,6 +30,7 @@ pub struct CapabilityRunArgs {
     pub topic: String,
     pub config: Map<String, Value>,
     pub enabled_tools: Vec<String>,
+    pub knowledge_bases: Vec<String>,
     pub profile: ResolvedLlmProfile,
     pub assistant_parent_id: Option<i64>,
     pub cancel: CancellationToken,
@@ -1466,6 +1467,447 @@ pub async fn run_visualize_pipeline(args: CapabilityRunArgs) -> Option<StreamEve
         &args.store,
         &args.bus,
         "visualize",
+        assistant_msg_id,
+        cost_summary,
+        None,
+    )
+    .await
+}
+
+/// Phase 5B native `audio_overview` capability:
+/// `retrieving` -> `script_writing` -> `voice_generation` -> `publishing`.
+/// Grounded in attached knowledge base(s) via `deeptutor-rag::HybridRagIndex`,
+/// writes two-voice MP3 + Markdown transcript to `<user_root>/outputs/audio_overview/`.
+pub async fn run_audio_overview_pipeline(args: CapabilityRunArgs) -> Option<StreamEvent> {
+    let kb_name = args.knowledge_bases.first().cloned().unwrap_or_default();
+    let topic = args
+        .config
+        .get("topic")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if args.topic.trim().is_empty() {
+                "Knowledge base overview".to_string()
+            } else {
+                args.topic.trim().to_string()
+            }
+        });
+    let max_chunks = args
+        .config
+        .get("max_context_chunks")
+        .and_then(Value::as_u64)
+        .unwrap_or(6)
+        .clamp(1, 12) as usize;
+    let target_minutes = args
+        .config
+        .get("target_minutes")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 20);
+
+    // ── Stage 1: retrieving ─────────────────────────────────────────
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "audio_overview",
+            "retrieving",
+            format!("Retrieving context from '{kb_name}'..."),
+            json!({ "kb_name": kb_name }),
+        )
+        .await;
+
+    let kb_root = args
+        .paths
+        .knowledge_bases_dir_for_user(&args.user_id, args.is_admin);
+    let kb_dir = kb_root.join(&kb_name);
+    let embedder = deeptutor_rag::embedder::resolve_active_embedding(&args.paths);
+    let mut retrieved_snippets = Vec::new();
+    let mut citations = Vec::new();
+    if let Ok(index) = deeptutor_rag::index::HybridRagIndex::open_for_kb(&kb_dir) {
+        let _ = index
+            .sync_kb_directory(&kb_dir, &args.client, embedder.as_ref())
+            .await;
+        if let Ok(res) = index
+            .search(
+                &kb_name,
+                &topic,
+                "hybrid",
+                max_chunks,
+                &args.client,
+                embedder.as_ref(),
+            )
+            .await
+        {
+            for (idx, hit) in res.hits.into_iter().enumerate() {
+                let sid = format!("src-{}", idx + 1);
+                retrieved_snippets.push(format!("[{sid}] ({}): {}", hit.filename, hit.snippet));
+                citations.push(json!({
+                    "type": "rag",
+                    "kb_name": kb_name,
+                    "source_id": sid,
+                    "title": hit.filename,
+                    "locator": hit.filename,
+                    "snippet": hit.snippet.chars().take(400).collect::<String>(),
+                }));
+            }
+        }
+    }
+
+    if !citations.is_empty() {
+        let _ = args
+            .bus
+            .emit(
+                StreamEventType::Sources,
+                "audio_overview",
+                "retrieving",
+                String::new(),
+                json!({ "sources": citations }),
+            )
+            .await;
+    }
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "audio_overview",
+            "retrieving",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // ── Stage 2: script_writing ─────────────────────────────────────
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "audio_overview",
+            "script_writing",
+            "Writing two-voice podcast script...",
+            json!({}),
+        )
+        .await;
+
+    let context_block = if retrieved_snippets.is_empty() {
+        format!("Topic: {topic}")
+    } else {
+        retrieved_snippets.join("\n\n")
+    };
+    let sys_prompt = format!(
+        "You are a podcast scriptwriter creating an engaging two-voice audio overview (~{target_minutes} min) \
+         between `host` and `expert` in language '{}'. Return ONLY valid JSON with shape:\n\
+         {{\"title\": \"...\", \"segments\": [{{\"speaker\": \"host\", \"text\": \"...\"}}, {{\"speaker\": \"expert\", \"text\": \"...\"}}]}}",
+        args.language
+    );
+    let user_prompt = format!(
+        "Topic: {topic}\n\nSource material:\n{context_block}\n\nGenerate 4-8 concise, natural dialogue turns grounded in the source material."
+    );
+    let script_messages = vec![
+        ChatMessage::system(sys_prompt),
+        ChatMessage::user(user_prompt),
+    ];
+    let mut usage = LlmUsage::default();
+    let script_raw = match complete_text(
+        &args.client,
+        &args.profile,
+        &script_messages,
+        args.cancel.clone(),
+    )
+    .await
+    {
+        Ok((txt, u)) => {
+            usage.accumulate(&u);
+            txt
+        }
+        Err(err) => {
+            return finish_and_persist_terminal(
+                &args.store,
+                &args.bus,
+                "audio_overview",
+                None,
+                json!({}),
+                Some(err),
+            )
+            .await;
+        }
+    };
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "audio_overview",
+            "script_writing",
+            "",
+            json!({}),
+        )
+        .await;
+
+    let parsed = parse_first_json_value(&script_raw).unwrap_or_else(|| {
+        json!({
+            "title": format!("Audio Overview: {topic}"),
+            "segments": [
+                { "speaker": "host", "text": format!("Welcome! Today we are exploring {topic}.") },
+                { "speaker": "expert", "text": script_raw.trim() }
+            ]
+        })
+    });
+    let title = parsed
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&topic)
+        .to_string();
+    let segments: Vec<Value> = parsed
+        .get("segments")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            vec![json!({
+                "speaker": "host",
+                "text": script_raw.trim(),
+            })]
+        });
+
+    // ── Stage 3: voice_generation ───────────────────────────────────
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "audio_overview",
+            "voice_generation",
+            "Synthesizing two-voice narration...",
+            json!({ "segment_count": segments.len() }),
+        )
+        .await;
+
+    let is_zh = args.language.to_ascii_lowercase().starts_with("zh");
+    let host_voice = args
+        .config
+        .get("host_voice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_zh {
+            "zh-CN-XiaoxiaoNeural"
+        } else {
+            "en-US-AriaNeural"
+        })
+        .to_string();
+    let expert_voice = args
+        .config
+        .get("expert_voice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_zh {
+            "zh-CN-YunxiNeural"
+        } else {
+            "en-US-GuyNeural"
+        })
+        .to_string();
+
+    let mock_audio = args
+        .config
+        .get("mock_tts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || std::env::var("DEEPTUTOR_AUDIO_OVERVIEW_SYNTH_MOCK")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let mut audio_bytes: Vec<u8> = Vec::new();
+    let mut transcript_lines = vec![format!("# {title}\n")];
+    for seg in &segments {
+        let speaker = seg.get("speaker").and_then(Value::as_str).unwrap_or("host");
+        let text = seg.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let label = if speaker == "expert" {
+            "Expert"
+        } else {
+            "Host"
+        };
+        transcript_lines.push(format!("**{label}:** {text}\n"));
+        if mock_audio {
+            audio_bytes.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x00\xFF\xFB\x90\x00");
+        } else {
+            let voice = if speaker == "expert" {
+                &expert_voice
+            } else {
+                &host_voice
+            };
+            if let Ok((chunk, _mime)) = deeptutor_media::edge_tts::synthesize_edge_mp3(
+                text,
+                Some(voice.as_str()),
+                Some(1.0),
+            )
+            .await
+            {
+                audio_bytes.extend_from_slice(&chunk);
+            }
+        }
+    }
+    let transcript = transcript_lines.join("\n");
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "audio_overview",
+            "voice_generation",
+            "",
+            json!({}),
+        )
+        .await;
+
+    // ── Stage 4: publishing ─────────────────────────────────────────
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageStart,
+            "audio_overview",
+            "publishing",
+            "Publishing audio overview and transcript...",
+            json!({}),
+        )
+        .await;
+
+    let turn_id = args.bus.turn_id().to_string();
+    let audio_filename = format!("{turn_id}.mp3");
+    let transcript_filename = format!("{turn_id}.md");
+    let out_dir = args
+        .paths
+        .user_workspace_root(&args.user_id, args.is_admin)
+        .join("user")
+        .join("outputs")
+        .join("audio_overview");
+    let audio_rel = format!("audio_overview/{audio_filename}");
+    let transcript_rel = format!("audio_overview/{transcript_filename}");
+    let out_dir_clone = out_dir.clone();
+    let audio_bytes_clone = audio_bytes.clone();
+    let transcript_clone = transcript.clone();
+    let af = audio_filename.clone();
+    let tf = transcript_filename.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if std::fs::create_dir_all(&out_dir_clone).is_ok() {
+            let _ = std::fs::write(out_dir_clone.join(&af), &audio_bytes_clone);
+            let _ = std::fs::write(out_dir_clone.join(&tf), &transcript_clone);
+        }
+    })
+    .await;
+
+    let workspace_items = vec![
+        json!({
+            "type": "workspace_item",
+            "kind": "audio",
+            "title": format!("{title}.mp3"),
+            "url": format!("/files/outputs/{audio_rel}"),
+            "path": audio_rel,
+            "size_bytes": audio_bytes.len(),
+        }),
+        json!({
+            "type": "workspace_item",
+            "kind": "transcript",
+            "title": format!("{title}.md"),
+            "url": format!("/files/outputs/{transcript_rel}"),
+            "path": transcript_rel,
+            "size_bytes": transcript.len(),
+        }),
+    ];
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::Sources,
+            "audio_overview",
+            "publishing",
+            String::new(),
+            json!({ "sources": workspace_items }),
+        )
+        .await;
+
+    let cost_summary = json!({
+        "model": args.profile.model,
+        "input_tokens": usage.prompt_tokens,
+        "output_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+    });
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::StageEnd,
+            "audio_overview",
+            "publishing",
+            "",
+            json!({}),
+        )
+        .await;
+    let result_payload = json!({
+        "response": transcript,
+        "title": title,
+        "kb_name": kb_name,
+        "selected_kbs": args.knowledge_bases,
+        "citations": citations,
+        "segments": segments,
+        "audio_path": audio_filename,
+        "transcript_path": transcript_filename,
+        "audio_url": format!("/files/outputs/{audio_rel}"),
+        "transcript_url": format!("/files/outputs/{transcript_rel}"),
+        "workspace_items": workspace_items,
+    });
+
+    let store_save = args.store.clone();
+    let sid_save = args.bus.session_id().to_string();
+    let tid_save = turn_id.clone();
+    let model_save = args.profile.model.clone();
+    let body_save = transcript.clone();
+    let meta_save = result_payload.clone();
+    let parent_id = args.assistant_parent_id;
+    let assistant_msg_id = tokio::task::spawn_blocking(move || {
+        store_save
+            .add_message(
+                &sid_save,
+                "assistant",
+                &body_save,
+                "audio_overview",
+                &[],
+                &[],
+                &json!({
+                    "turn_id": tid_save,
+                    "model": model_save,
+                    "execution_runtime": "rust-native",
+                    "audio_overview": meta_save,
+                }),
+                parent_id,
+                parent_id.is_none(),
+            )
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let mut result_meta = result_payload;
+    if let Some(obj) = result_meta.as_object_mut() {
+        obj.insert("assistant_message_id".into(), json!(assistant_msg_id));
+    }
+    let _ = args
+        .bus
+        .emit(
+            StreamEventType::Result,
+            "audio_overview",
+            "publishing",
+            transcript,
+            result_meta,
+        )
+        .await;
+
+    finish_and_persist_terminal(
+        &args.store,
+        &args.bus,
+        "audio_overview",
         assistant_msg_id,
         cost_summary,
         None,

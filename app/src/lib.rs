@@ -1,10 +1,12 @@
 pub mod native_routes;
 pub mod original;
 pub mod phase5a_routes;
+pub mod phase5b_routes;
 pub mod ports;
 pub mod security_guard;
 pub mod units;
 pub mod ws_proxy;
+pub mod ws_quiz_judge;
 pub mod ws_unified;
 
 use axum::Router;
@@ -58,7 +60,7 @@ async fn front_door_status(State(state): State<AppState>) -> Json<FrontDoorStatu
 
     Json(FrontDoorStatus {
         service: "deeptutor-server",
-        phase: "phase-5a-foundation-files-users-probes",
+        phase: "phase-5b-mastery-practice-quiz-audio",
         mode: state.original.mode_label(),
         upstream_base: state.original.upstream_base().to_string(),
         runtime_home: state.core.paths.home.display().to_string(),

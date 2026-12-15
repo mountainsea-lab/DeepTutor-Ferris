@@ -479,6 +479,7 @@ pub fn active_native_routes() -> Vec<&'static str> {
         routes.push("WS /ws");
     }
     routes.extend(crate::phase5a_routes::active_routes());
+    routes.extend(crate::phase5b_routes::active_routes());
     routes
 }
 
@@ -1860,7 +1861,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/mastery-paths/topics",
-            get(route_mastery_topics_list).fallback(proxy_unported_method),
+            get(route_mastery_topics_list)
+                .post(crate::phase5b_routes::route_mastery_create_topic)
+                .fallback(proxy_unported_method),
         )
         .route(
             "/api/mastery-paths/progress",
@@ -1868,7 +1871,10 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/mastery-paths/progress/{book_id}",
-            get(route_mastery_progress_get).fallback(proxy_unported_method),
+            get(route_mastery_progress_get)
+                .patch(crate::phase5b_routes::route_mastery_progress_patch)
+                .delete(crate::phase5b_routes::route_mastery_progress_delete)
+                .fallback(proxy_unported_method),
         )
         .route(
             "/api/mastery-paths/reading/records",
@@ -2085,6 +2091,7 @@ pub fn router() -> Router<AppState> {
                 .fallback(proxy_unported_method),
         )
         .merge(crate::phase5a_routes::router())
+        .merge(crate::phase5b_routes::router())
 }
 
 // ── Phase 2.3 Native /api/memory handlers ───────────────────────────

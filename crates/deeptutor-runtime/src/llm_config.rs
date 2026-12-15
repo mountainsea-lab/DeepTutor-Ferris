@@ -120,9 +120,19 @@ fn check_native_admission_inner(
         .unwrap_or("chat");
     if !matches!(
         cap,
-        "chat" | "ask_questions" | "deep_solve" | "deep_question" | "deep_research" | "visualize"
+        "chat"
+            | "ask_questions"
+            | "deep_solve"
+            | "deep_question"
+            | "deep_research"
+            | "visualize"
+            | "mastery_path"
+            | "audio_overview"
     ) {
         return AdmissionDecision::FallbackPython("non_native_capability");
+    }
+    if cap == "audio_overview" && payload.knowledge_bases.is_empty() {
+        return AdmissionDecision::FallbackPython("audio_overview_missing_kb");
     }
     if cap == "visualize"
         && payload
@@ -193,7 +203,8 @@ fn check_native_admission_inner(
     {
         return AdmissionDecision::FallbackPython("unported_tool_requested");
     }
-    if payload.mastery_path_id.is_some()
+    let mastery_allowed = cap == "mastery_path";
+    if (payload.mastery_path_id.is_some() && !mastery_allowed)
         || payload.reading_material_id.is_some()
         || payload.note_document_id.is_some()
         || payload.timed_media_id.is_some()
@@ -202,10 +213,11 @@ fn check_native_admission_inner(
             .as_deref()
             .is_some_and(|s| !s.is_empty())
         || payload.persona.as_deref().is_some_and(|s| !s.is_empty())
-        || payload
-            .workspace_mode
-            .as_deref()
-            .is_some_and(|s| !s.is_empty() && s != "chat")
+        || payload.workspace_mode.as_deref().is_some_and(|s| {
+            !s.is_empty()
+                && s != "chat"
+                && !(mastery_allowed && (s == "mastery" || s == "mastery_path"))
+        })
         || payload
             .workspace_id
             .as_deref()

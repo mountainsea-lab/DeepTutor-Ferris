@@ -6,7 +6,7 @@ Pure-Rust backend and native CLI implementation of DeepTutor, compatible with th
 
 - **Zero Python Backend Required**: `deeptutor-server` automatically runs in standalone Rust mode when no Python source tree is present (`DEEPTUTOR_STANDALONE_RUST=1` by default).
 - **13-Crate Modular Workspace**:
-  - `app/` (`deeptutor-server`): **286 native HTTP routes + Protocol v2.0 `WS /ws`**, CORS parity, and native WAF/CIDR/rate-limit `security_guard`.
+  - `app/` (`deeptutor-server`): **323 native HTTP routes + 2 native WebSockets (`WS /ws` & `WS /ws/questions/judge`)**, CORS parity, and native WAF/CIDR/rate-limit `security_guard`.
   - `crates/deeptutor-config/`: Runtime home (`DEEPTUTOR_HOME`), atomic settings (`data/user/settings/*.json`), and all **25 vendored module manifests** compiled into the binary.
   - `crates/deeptutor-auth/`: HS256 JWT, bcrypt, first-admin bootstrap, cookie & Bearer extractors.
   - `crates/deeptutor-store/`: SQLite WAL session/turn/event & Question Notebook store, PocketBase client, and pure-Rust RESP2 Redis coordinator.
@@ -16,8 +16,8 @@ Pure-Rust backend and native CLI implementation of DeepTutor, compatible with th
   - `crates/deeptutor-media/`: Microsoft Edge Read-Aloud WSS TTS & YouTube transcript fetcher (`M-12`).
   - `crates/deeptutor-fetch/`: Keyless DuckDuckGo HTML search & SSRF-hardened HTML-to-Markdown fetcher (`M-13`).
   - `crates/deeptutor-subagent/`: 12-backend CLI detector, VT100 terminal scrubber, and streaming-JSON runner (`M-14`).
-  - `crates/deeptutor-runtime/`: Multi-provider SSE (OpenAI / Anthropic / Gemini), 12 native tools, and 6 native capabilities (`chat`, `ask_questions`, `deep_solve`, `deep_question`, `deep_research`, `visualize`).
-  - `crates/deeptutor-core-routes/`: Complete native HTTP handler suite (Workbench, Dashboard, Task Board, Calendar + RFC 5545 ICS, KB, Notebooks, Memory v3, Co-Writer, Mastery, Reading, Partners, Subagents, MarginNote 4, Settings).
+  - `crates/deeptutor-runtime/`: Multi-provider SSE (OpenAI / Anthropic / Gemini), 12 native tools, and **8 native capabilities** (`chat`, `ask_questions`, `deep_solve`, `deep_question`, `deep_research`, `visualize`, `mastery_path`, `audio_overview`).
+  - `crates/deeptutor-core-routes/`: Complete native HTTP handler suite (Workbench, Dashboard, Task Board, Calendar + RFC 5545 ICS, Files/Library/Creations, Users/Multi-User, KB, Notebooks, Question Notebook + SM-2 Practice, Memory v3, Co-Writer, Mastery Path full CRUD/Strategies/Board, Reading, Partners, Subagents, MarginNote 4, Settings + Live Probes).
   - `crates/deeptutor-cli/`: Native `deeptutor` CLI.
 
 ## Quick Start
