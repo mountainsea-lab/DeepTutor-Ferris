@@ -59,22 +59,262 @@
 //! - `POST /api/partner-groups/{group_id}/turns/{turn_id}/partners/{partner_id}/retry`
 //! - `POST /api/partner-groups/{group_id}/rounds/{turn_id}/summary`
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use deeptutor_auth::CurrentUser;
 use deeptutor_config::{RuntimePaths, USER_TOGGLEABLE_TOOL_NAMES};
+use deeptutor_partners::channels::{ChannelClient, SlackEventOutcome};
 use deeptutor_partners::config::{PartnerConfig, PartnerStore};
+use deeptutor_partners::domestic::{DomesticImClient, FeishuEventOutcome};
+use deeptutor_partners::matrix::MatrixClient;
 use deeptutor_runtime::{ChatMessage, complete_text, resolve_active_llm};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+// ── Phase 6B In-Process Tokio PartnerSupervisor ──────────────────────────
+
+#[derive(Clone)]
+struct RunningPartnerHandle {
+    cancel: CancellationToken,
+    channels: Vec<String>,
+    messages_processed: Arc<Mutex<u64>>,
+}
+
+fn partner_supervisor() -> &'static Arc<Mutex<HashMap<String, RunningPartnerHandle>>> {
+    static SUP: OnceLock<Arc<Mutex<HashMap<String, RunningPartnerHandle>>>> = OnceLock::new();
+    SUP.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
+fn stop_partner_tasks(partner_id: &str) -> usize {
+    let removed = {
+        let mut map = partner_supervisor()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(partner_id)
+    };
+    if let Some(handle) = removed {
+        handle.cancel.cancel();
+        handle.channels.len()
+    } else {
+        0
+    }
+}
+
+fn spawn_partner_supervisor(
+    paths: RuntimePaths,
+    partner_id: String,
+    cfg: PartnerConfig,
+) -> Vec<String> {
+    stop_partner_tasks(&partner_id);
+    let cancel = CancellationToken::new();
+    let counter = Arc::new(Mutex::new(0u64));
+    let mut spawned_channels = Vec::new();
+
+    for (ch_name, ch_cfg) in &cfg.channels {
+        let enabled = ch_cfg
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !enabled {
+            continue;
+        }
+        spawned_channels.push(ch_name.clone());
+
+        if ch_name == "telegram" {
+            let token = ch_cfg
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let api_base = ch_cfg
+                .get("api_base")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://api.telegram.org")
+                .to_string();
+            if !token.is_empty() {
+                let bg_paths = paths.clone();
+                let bg_pid = partner_id.clone();
+                let bg_cfg = cfg.clone();
+                let bg_cancel = cancel.clone();
+                let bg_counter = counter.clone();
+                tokio::spawn(async move {
+                    let Ok(client) = ChannelClient::new() else {
+                        return;
+                    };
+                    let mut offset: Option<i64> = None;
+                    loop {
+                        if bg_cancel.is_cancelled() {
+                            break;
+                        }
+                        let poll = tokio::select! {
+                            () = bg_cancel.cancelled() => break,
+                            res = client.telegram_get_updates(&api_base, &token, offset, 5) => res,
+                        };
+                        match poll {
+                            Ok((updates, next_off)) => {
+                                offset = next_off;
+                                for (_uid, msg) in updates {
+                                    let reply =
+                                        run_partner_reply(&bg_paths, &bg_pid, &bg_cfg, &msg.text)
+                                            .await;
+                                    let _ = client
+                                        .telegram_send_message(
+                                            &api_base,
+                                            &token,
+                                            &msg.chat_id,
+                                            &reply,
+                                        )
+                                        .await;
+                                    let session_key = format!("telegram:{}", msg.chat_id);
+                                    record_partner_turn(
+                                        &bg_paths,
+                                        &bg_pid,
+                                        &session_key,
+                                        &msg.text,
+                                        &reply,
+                                    );
+                                    if let Ok(mut c) = bg_counter.lock() {
+                                        *c += 1;
+                                    }
+                                }
+                                tokio::select! {
+                                    () = bg_cancel.cancelled() => break,
+                                    () = tokio::time::sleep(Duration::from_millis(120)) => {}
+                                }
+                            }
+                            Err(_) => {
+                                tokio::select! {
+                                    () = bg_cancel.cancelled() => break,
+                                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        } else if ch_name == "matrix" {
+            let homeserver = ch_cfg
+                .get("homeserver")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let access_token = ch_cfg
+                .get("access_token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let user_id = ch_cfg
+                .get("user_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !homeserver.is_empty() && !access_token.is_empty() {
+                let bg_paths = paths.clone();
+                let bg_pid = partner_id.clone();
+                let bg_cfg = cfg.clone();
+                let bg_cancel = cancel.clone();
+                let bg_counter = counter.clone();
+                tokio::spawn(async move {
+                    let Ok(client) = MatrixClient::new(&homeserver, &access_token, &user_id) else {
+                        return;
+                    };
+                    let mut since: Option<String> = None;
+                    loop {
+                        if bg_cancel.is_cancelled() {
+                            break;
+                        }
+                        let sync = tokio::select! {
+                            () = bg_cancel.cancelled() => break,
+                            res = client.sync_once(since.as_deref(), 5_000) => res,
+                        };
+                        match sync {
+                            Ok(batch) => {
+                                if !batch.next_batch.is_empty() {
+                                    since = Some(batch.next_batch);
+                                }
+                                for msg in batch.messages {
+                                    let reply =
+                                        run_partner_reply(&bg_paths, &bg_pid, &bg_cfg, &msg.text)
+                                            .await;
+                                    let _ =
+                                        client.send_room_message(&msg.chat_id, &reply, None).await;
+                                    let session_key = format!("matrix:{}", msg.chat_id);
+                                    record_partner_turn(
+                                        &bg_paths,
+                                        &bg_pid,
+                                        &session_key,
+                                        &msg.text,
+                                        &reply,
+                                    );
+                                    if let Ok(mut c) = bg_counter.lock() {
+                                        *c += 1;
+                                    }
+                                }
+                                tokio::select! {
+                                    () = bg_cancel.cancelled() => break,
+                                    () = tokio::time::sleep(Duration::from_millis(120)) => {}
+                                }
+                            }
+                            Err(_) => {
+                                tokio::select! {
+                                    () = bg_cancel.cancelled() => break,
+                                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    let mut map = partner_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        partner_id,
+        RunningPartnerHandle {
+            cancel,
+            channels: spawned_channels.clone(),
+            messages_processed: counter,
+        },
+    );
+    spawned_channels
+}
+
+fn verify_simple_hmac_hex(secret: &str, body: &[u8], provided: &str) -> bool {
+    let clean = provided
+        .trim()
+        .strip_prefix("sha256=")
+        .unwrap_or(provided.trim());
+    let mut h = Sha256::new();
+    h.update(secret.as_bytes());
+    h.update(b":");
+    h.update(body);
+    let expected = h
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    expected.eq_ignore_ascii_case(clean)
+}
 
 fn err_resp(status: StatusCode, detail: impl Into<String>) -> Response {
     (status, Json(json!({ "detail": detail.into() }))).into_response()
@@ -355,14 +595,16 @@ pub async fn partner_start_handler(
     user: CurrentUser,
     partner_id: String,
 ) -> Response {
-    let _cfg = match load_partner_checked(&paths, &user, &partner_id) {
+    let cfg = match load_partner_checked(&paths, &user, &partner_id) {
         Ok(c) => c,
         Err(r) => return r,
     };
+    let active_channels = spawn_partner_supervisor(paths.clone(), partner_id.clone(), cfg);
     let mut st = load_partner_runtime_state(&paths, &partner_id);
     st["running"] = json!(true);
     st["started_at"] = json!(now_ts());
     st["partner_id"] = json!(partner_id);
+    st["active_channels"] = json!(active_channels);
     let _ = write_json(
         &partner_dir(&paths, &partner_id).join("runtime_state.json"),
         &st,
@@ -371,7 +613,8 @@ pub async fn partner_start_handler(
         "partner_id": partner_id,
         "status": "running",
         "running": true,
-        "runtime": "rust-native-supervisor",
+        "active_channels": active_channels,
+        "runtime": "rust-tokio-supervisor",
     }))
     .into_response()
 }
@@ -384,6 +627,7 @@ pub async fn partner_stop_handler(
     if let Err(r) = load_partner_checked(&paths, &user, &partner_id) {
         return r;
     }
+    let stopped_tasks = stop_partner_tasks(&partner_id);
     let mut st = load_partner_runtime_state(&paths, &partner_id);
     st["running"] = json!(false);
     st["stopped_at"] = json!(now_ts());
@@ -395,8 +639,180 @@ pub async fn partner_stop_handler(
         "partner_id": partner_id,
         "status": "stopped",
         "running": false,
+        "stopped_tasks": stopped_tasks,
     }))
     .into_response()
+}
+
+/// Phase 6B real inbound IM webhook intake (`POST /api/partners/{partner_id}/webhook/{channel}`).
+/// Verifies channel-specific HMAC / verification tokens, runs `run_partner_reply`, records history,
+/// and optionally dispatches outbound replies.
+pub async fn partner_inbound_webhook_handler(
+    paths: RuntimePaths,
+    partner_id: String,
+    channel: String,
+    headers: HeaderMap,
+    raw_body: Vec<u8>,
+) -> Response {
+    if !safe_id(&partner_id) {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid partner_id");
+    }
+    let store = PartnerStore::new(&paths);
+    let Ok(Some(cfg)) = store.load_config(&partner_id) else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            format!("Partner `{partner_id}` not found"),
+        );
+    };
+    let ch_key = channel.trim().to_ascii_lowercase();
+    let ch_cfg = cfg.channels.get(&ch_key).cloned().unwrap_or(json!({}));
+    let payload: Value = serde_json::from_slice(&raw_body).unwrap_or(json!({}));
+
+    match ch_key.as_str() {
+        "slack" => {
+            let secret = ch_cfg
+                .get("signing_secret")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !secret.is_empty() {
+                let ts = headers
+                    .get("x-slack-request-timestamp")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let sig = headers
+                    .get("x-slack-signature")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !ChannelClient::slack_verify_signature(secret, ts, &raw_body, sig) {
+                    return err_resp(StatusCode::UNAUTHORIZED, "Invalid Slack HMAC signature");
+                }
+            }
+            match ChannelClient::slack_parse_event(&payload) {
+                SlackEventOutcome::UrlVerification { challenge } => {
+                    Json(json!({ "challenge": challenge })).into_response()
+                }
+                SlackEventOutcome::Message(msg) => {
+                    let reply = run_partner_reply(&paths, &partner_id, &cfg, &msg.text).await;
+                    let (turn_id, _) = record_partner_turn(
+                        &paths,
+                        &partner_id,
+                        &format!("slack:{}", msg.chat_id),
+                        &msg.text,
+                        &reply,
+                    );
+                    Json(json!({
+                        "ok": true,
+                        "channel": "slack",
+                        "turn_id": turn_id,
+                        "reply": reply,
+                    }))
+                    .into_response()
+                }
+                SlackEventOutcome::Ignored => {
+                    Json(json!({ "ok": true, "ignored": true })).into_response()
+                }
+            }
+        }
+        "feishu" => {
+            let vtoken = ch_cfg.get("verification_token").and_then(Value::as_str);
+            match DomesticImClient::feishu_parse_callback(&payload, vtoken) {
+                Ok(FeishuEventOutcome::UrlVerification { challenge }) => {
+                    Json(json!({ "challenge": challenge })).into_response()
+                }
+                Ok(FeishuEventOutcome::Message(msg)) => {
+                    let reply = run_partner_reply(&paths, &partner_id, &cfg, &msg.text).await;
+                    let (turn_id, _) = record_partner_turn(
+                        &paths,
+                        &partner_id,
+                        &format!("feishu:{}", msg.chat_id),
+                        &msg.text,
+                        &reply,
+                    );
+                    Json(json!({
+                        "ok": true,
+                        "channel": "feishu",
+                        "turn_id": turn_id,
+                        "reply": reply,
+                    }))
+                    .into_response()
+                }
+                Ok(FeishuEventOutcome::Ignored) => {
+                    Json(json!({ "ok": true, "ignored": true })).into_response()
+                }
+                Err(err) => err_resp(StatusCode::UNAUTHORIZED, err.to_string()),
+            }
+        }
+        _ => {
+            let secret = ch_cfg
+                .get("secret")
+                .or_else(|| ch_cfg.get("webhook_secret"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !secret.is_empty() {
+                let sig = headers
+                    .get("x-webhook-signature")
+                    .or_else(|| headers.get("x-signature"))
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !verify_simple_hmac_hex(secret, &raw_body, sig) {
+                    return err_resp(StatusCode::UNAUTHORIZED, "Invalid webhook HMAC signature");
+                }
+            }
+            let text = payload
+                .get("text")
+                .or_else(|| payload.pointer("/text/content"))
+                .or_else(|| payload.get("content"))
+                .or_else(|| payload.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                return Json(json!({ "ok": true, "ignored": true })).into_response();
+            }
+            let chat_id = payload
+                .get("chat_id")
+                .or_else(|| payload.get("conversationId"))
+                .or_else(|| payload.get("sender_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            let reply = run_partner_reply(&paths, &partner_id, &cfg, &text).await;
+            let (turn_id, _) = record_partner_turn(
+                &paths,
+                &partner_id,
+                &format!("{ch_key}:{chat_id}"),
+                &text,
+                &reply,
+            );
+            if let Some(outbound) = ch_cfg
+                .get("outbound_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Ok(client) = ChannelClient::new()
+            {
+                let _ = client
+                    .webhook_send_message(
+                        outbound,
+                        &json!({
+                            "partner_id": partner_id,
+                            "channel": ch_key,
+                            "chat_id": chat_id,
+                            "text": reply,
+                            "turn_id": turn_id,
+                        }),
+                    )
+                    .await;
+            }
+            Json(json!({
+                "ok": true,
+                "channel": ch_key,
+                "turn_id": turn_id,
+                "reply": reply,
+            }))
+            .into_response()
+        }
+    }
 }
 
 pub async fn partner_channels_reload_handler(
@@ -441,7 +857,21 @@ pub async fn partner_channels_status_handler(
         Err(r) => return r,
     };
     let st = load_partner_runtime_state(&paths, &partner_id);
-    let running = st["running"].as_bool().unwrap_or(false);
+    let (live_running, messages_processed) = {
+        let map = partner_supervisor()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(&partner_id) {
+            Some(h) => (
+                !h.cancel.is_cancelled(),
+                *h.messages_processed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            None => (false, 0),
+        }
+    };
+    let running = live_running || st["running"].as_bool().unwrap_or(false);
     let mut channels = Map::new();
     for (ch_name, ch_cfg) in &cfg.channels {
         let enabled = ch_cfg
@@ -453,6 +883,7 @@ pub async fn partner_channels_status_handler(
             json!({
                 "enabled": enabled,
                 "connected": running && enabled,
+                "live_supervisor": live_running && enabled,
                 "state": if running && enabled { "connected" } else if enabled { "stopped" } else { "disabled" },
             }),
         );
@@ -460,6 +891,8 @@ pub async fn partner_channels_status_handler(
     Json(json!({
         "partner_id": partner_id,
         "running": running,
+        "live_supervisor": live_running,
+        "messages_processed": messages_processed,
         "channels": channels,
     }))
     .into_response()

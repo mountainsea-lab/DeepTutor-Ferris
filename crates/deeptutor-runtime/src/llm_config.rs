@@ -199,9 +199,8 @@ fn check_native_admission_inner(
     {
         return AdmissionDecision::FallbackPython("references_require_python_context");
     }
-    if !payload.skills.is_empty() || !payload.mcp.is_empty() {
-        return AdmissionDecision::FallbackPython("skills_or_mcp_requested");
-    }
+    // Phase 6B: `payload.skills` (via dynamic `read_skill`) and `payload.mcp`
+    // (via Streamable-HTTP `mcp_call`) are now admitted natively in Rust!
     if let Some(ref tools) = payload.tools
         && tools.iter().any(|t| !is_native_tool_name(t))
     {

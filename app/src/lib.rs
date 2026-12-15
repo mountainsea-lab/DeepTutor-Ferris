@@ -65,7 +65,7 @@ async fn front_door_status(State(state): State<AppState>) -> Json<FrontDoorStatu
 
     Json(FrontDoorStatus {
         service: "deeptutor-server",
-        phase: "phase-6a-100pct-openapi-parity",
+        phase: "phase-6b-runtime-depth-parity",
         mode: state.original.mode_label(),
         upstream_base: state.original.upstream_base().to_string(),
         runtime_home: state.core.paths.home.display().to_string(),

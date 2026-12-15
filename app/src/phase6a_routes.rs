@@ -21,6 +21,7 @@ use deeptutor_core_routes::business_tail_routes::{
     subagents_sync_backend_handler, system_runtime_status_handler,
 };
 use deeptutor_core_routes::notebook_routes::AddRecordPayload;
+use deeptutor_core_routes::partners_runtime_routes::partner_inbound_webhook_handler;
 use deeptutor_core_routes::settings_advanced_routes::{
     CatalogServicePayload, CodexOAuthCompletePayload, CodexReasoningEffortPayload,
     DoclingRemoteTestPayload, DocumentParsingUpdatePayload, EngineNamePayload, JobCursorQuery,
@@ -207,6 +208,9 @@ pub fn active_routes() -> Vec<&'static str> {
     }
     if !unit_killed_to_original("SYSTEM_CORE") {
         routes.push("GET /api/system/runtime");
+    }
+    if !unit_killed_to_original("PARTNERS") {
+        routes.push("POST /api/partners/{partner_id}/webhook/{channel}");
     }
     routes
 }
@@ -587,6 +591,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/system/runtime",
             get(route_system_runtime).fallback(proxy_unported_method),
+        )
+        .route(
+            "/api/partners/{partner_id}/webhook/{channel}",
+            post(route_partner_inbound_webhook).fallback(proxy_unported_method),
         )
 }
 
@@ -1963,4 +1971,27 @@ async fn route_system_runtime(State(state): State<AppState>, req: Request) -> Re
         Err(r) => return r,
     };
     system_runtime_status_handler(user, 0).await
+}
+
+async fn route_partner_inbound_webhook(
+    State(state): State<AppState>,
+    Path((partner_id, channel)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    if unit_killed_to_original("PARTNERS") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let headers = req.headers().clone();
+    let raw_body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
+    partner_inbound_webhook_handler(
+        state.core.paths.clone(),
+        partner_id,
+        channel,
+        headers,
+        raw_body,
+    )
+    .await
 }

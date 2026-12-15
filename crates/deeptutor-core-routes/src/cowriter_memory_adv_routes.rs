@@ -1678,12 +1678,14 @@ fn strip_entry_anchor(line: &str) -> String {
     }
 }
 
-fn execute_memory_run(
+async fn execute_memory_run(
+    paths: &RuntimePaths,
     mem_root: &Path,
     layer: &str,
     key: &str,
     mode: &str,
     language: &str,
+    llm_selection: Option<&Value>,
 ) -> MemoryRunRecord {
     let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = now_unix_secs();
@@ -1832,11 +1834,48 @@ fn execute_memory_run(
                 }
                 let _ = fs::write(&doc_file, anchored);
             }
+            // Phase 6B: Optional LLM-assisted consolidation synthesis when an active LLM is configured.
+            let mut llm_proposal: Option<String> = None;
+            if let Some(profile) = resolve_active_llm(paths, llm_selection)
+                && !profile.base_url.trim().is_empty()
+                && !profile.model.trim().is_empty()
+            {
+                let prompt = format!(
+                    "Consolidate this {layer}/{key} memory document (mode={mode}, language={language}). \
+                     Return 1-3 concise markdown bullet points summarizing durable learner insights:\n\n{}",
+                    before.chars().take(4000).collect::<String>()
+                );
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .unwrap_or_default();
+                let cancel = CancellationToken::new();
+                if let Ok((text, _usage)) = complete_text(
+                    &client,
+                    &profile,
+                    &[
+                        ChatMessage::system(
+                            "You are DeepTutor's Memory Consolidator. Produce concise markdown bullet points.",
+                        ),
+                        ChatMessage::user(prompt),
+                    ],
+                    cancel,
+                )
+                .await
+                    && !text.trim().is_empty()
+                {
+                    llm_proposal = Some(text.trim().to_string());
+                }
+            }
             push_run_event(
                 &mut rec,
                 "update_result",
                 &format!("Consolidated {} new items", new_bullets.len()),
-                json!({ "added": new_bullets.len() }),
+                json!({
+                    "added": new_bullets.len(),
+                    "llm_assisted": llm_proposal.is_some(),
+                    "llm_proposal": llm_proposal,
+                }),
             );
         }
     }
@@ -1899,7 +1938,16 @@ pub async fn memory_start_run_handler(
         );
     }
     let mem_root = paths.memory_dir_for_user(&user.id, user.is_admin());
-    let rec = execute_memory_run(&mem_root, lyr, key, &payload.mode, &payload.language);
+    let rec = execute_memory_run(
+        &paths,
+        &mem_root,
+        lyr,
+        key,
+        &payload.mode,
+        &payload.language,
+        payload.llm_selection.as_ref(),
+    )
+    .await;
     Json(rec.to_api_json()).into_response()
 }
 
@@ -2069,7 +2117,7 @@ pub async fn memory_legacy_mode_stream_handler(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "en".to_string());
     let mem_root = paths.memory_dir_for_user(&user.id, user.is_admin());
-    let rec = execute_memory_run(&mem_root, lyr, k, mode, &lang);
+    let rec = execute_memory_run(&paths, &mem_root, lyr, k, mode, &lang, None).await;
     let events: Vec<Result<Event, Infallible>> = rec
         .events
         .into_iter()

@@ -303,6 +303,41 @@ impl ChannelClient {
         })
     }
 
+    /// Long-poll Telegram `getUpdates`, returning `(updates, next_offset)`.
+    pub async fn telegram_get_updates(
+        &self,
+        api_base: &str,
+        bot_token: &str,
+        offset: Option<i64>,
+        timeout_secs: u64,
+    ) -> Result<(Vec<(i64, InboundMessage)>, Option<i64>), PartnerError> {
+        let base = api_base.trim_end_matches('/');
+        let mut url = format!("{base}/bot{bot_token}/getUpdates?timeout={timeout_secs}");
+        if let Some(off) = offset {
+            url.push_str(&format!("&offset={off}"));
+        }
+        let resp: Value = self.http.get(&url).send().await?.json().await?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(PartnerError::Channel(format!(
+                "Telegram getUpdates failed: {resp}"
+            )));
+        }
+        let mut out = Vec::new();
+        let mut next_offset = offset;
+        if let Some(arr) = resp.get("result").and_then(Value::as_array) {
+            for upd in arr {
+                let uid = upd.get("update_id").and_then(Value::as_i64).unwrap_or(0);
+                if uid > 0 {
+                    next_offset = Some(next_offset.map_or(uid + 1, |cur| cur.max(uid + 1)));
+                }
+                if let Some(msg) = Self::telegram_parse_update(upd) {
+                    out.push((uid, msg));
+                }
+            }
+        }
+        Ok((out, next_offset))
+    }
+
     pub fn telegram_parse_update(update: &Value) -> Option<InboundMessage> {
         let msg = update.get("message")?;
         let text = msg

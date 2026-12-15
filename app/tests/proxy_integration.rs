@@ -536,7 +536,7 @@ async fn exposes_front_door_status_and_dual_mode_boundaries() {
         .await
         .unwrap();
     assert_eq!(status["service"], "deeptutor-server");
-    assert_eq!(status["phase"], "phase-6a-100pct-openapi-parity");
+    assert_eq!(status["phase"], "phase-6b-runtime-depth-parity");
     assert_eq!(status["mode"], "external_upstream");
     assert_eq!(status["permanent_boundaries"], 4);
     assert_eq!(status["replaceable_modules"], 15);
@@ -9491,7 +9491,7 @@ async fn handles_phase6a_100pct_openapi_parity_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(status["phase"], "phase-6a-100pct-openapi-parity");
+    assert_eq!(status["phase"], "phase-6b-runtime-depth-parity");
 
     let all_settings: Value = client
         .get(format!("http://{server}/api/settings"))
@@ -9943,4 +9943,414 @@ async fn handles_phase6a_100pct_openapi_parity_end_to_end() {
     assert_eq!(plug_ping["ok"], true);
     assert_eq!(plug_ping["plugin_id"], "demo-plug");
     assert_eq!(plug_ping["body"]["hello"], "world");
+}
+
+#[tokio::test]
+async fn handles_phase6b_partner_supervisor_tools_skills_mcp_and_llm_memory_consolidator() {
+    use axum::body::Body;
+    use axum::response::Response;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(dir.path());
+    fs::create_dir_all(paths.settings_dir()).unwrap();
+
+    // 1. Mock combined OpenAI LLM + Images + Zotero + MCP + Telegram Bot API server
+    let sent_tg_replies: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let tg_poll_count = Arc::new(AtomicUsize::new(0));
+    let tg_replies_clone = sent_tg_replies.clone();
+    let tg_poll_clone = tg_poll_count.clone();
+
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                if is_stream {
+                    let has_tool_result = body["messages"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
+                    let sse = if !has_tool_result {
+                        let tc = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_mcp_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "mcp_call",
+                                            "arguments": "{\"server\":\"calc-mcp\",\"tool_name\":\"add\",\"arguments\":{\"a\":2,\"b\":3}}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": null
+                            }]
+                        });
+                        let done = json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] });
+                        format!("data: {tc}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+                    } else {
+                        let msg = json!({
+                            "choices": [{
+                                "delta": { "content": "MCP add(2,3) returned 5!" },
+                                "finish_reason": null
+                            }]
+                        });
+                        let done = json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] });
+                        format!("data: {msg}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                } else {
+                    Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "- Consolidated durable learner insight from mock LLM." }
+                        }]
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/images/generations",
+            post(|| async {
+                Json(json!({
+                    "data": [{ "b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=" }]
+                }))
+            }),
+        )
+        .route(
+            "/zotero/users/12345/items",
+            get(|| async {
+                Json(json!([{
+                    "key": "ZOTKEY1",
+                    "data": {
+                        "title": "Deep Learning Foundations",
+                        "date": "2024",
+                        "url": "https://example.org/dl",
+                        "creators": [{ "firstName": "Ada", "lastName": "Lovelace" }],
+                        "abstractNote": "A rigorous overview of gradient descent."
+                    }
+                }]))
+            }),
+        )
+        .route(
+            "/mcp",
+            post(|Json(body): Json<Value>| async move {
+                let method = body["method"].as_str().unwrap_or("");
+                if method == "tools/list" {
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [{ "name": "add" }] } }))
+                } else {
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "5" }] } }))
+                }
+            }),
+        )
+        .route(
+            "/botTESTTOKEN/getUpdates",
+            get(move || {
+                let poll = tg_poll_clone.clone();
+                async move {
+                    if poll.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(json!({
+                            "ok": true,
+                            "result": [{
+                                "update_id": 1001,
+                                "message": {
+                                    "message_id": 77,
+                                    "chat": { "id": 555 },
+                                    "from": { "id": 999 },
+                                    "text": "Explain Bayes theorem"
+                                }
+                            }]
+                        }))
+                    } else {
+                        Json(json!({ "ok": true, "result": [] }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/botTESTTOKEN/sendMessage",
+            post(move |Json(body): Json<Value>| {
+                let replies = tg_replies_clone.clone();
+                async move {
+                    let txt = body["text"].as_str().unwrap_or("").to_string();
+                    replies.lock().await.push(txt);
+                    Json(json!({ "ok": true, "result": { "message_id": 88 } }))
+                }
+            }),
+        );
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    // Configure model_catalog.json (LLM + imagegen), integrations.json (Zotero), mcp.json, and a skill
+    fs::write(
+        paths.settings_dir().join("model_catalog.json"),
+        json!({
+            "services": {
+                "llm": {
+                    "active_profile_id": "p1",
+                    "active_model_id": "m1",
+                    "profiles": [{
+                        "id": "p1",
+                        "binding": "openai",
+                        "base_url": format!("http://{mock_addr}/v1"),
+                        "api_key": "sk-test",
+                        "models": [{ "id": "m1", "model": "mock-gpt" }]
+                    }]
+                },
+                "imagegen": {
+                    "active_profile_id": "img1",
+                    "active_model_id": "im1",
+                    "profiles": [{
+                        "id": "img1",
+                        "binding": "openai",
+                        "base_url": format!("http://{mock_addr}/v1"),
+                        "api_key": "sk-test",
+                        "models": [{ "id": "im1", "model": "gpt-image-1" }]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        paths.settings_dir().join("integrations.json"),
+        json!({
+            "zotero": {
+                "api_base": format!("http://{mock_addr}/zotero"),
+                "library_id": "12345",
+                "api_key": "zot-secret",
+                "library_type": "user"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        paths.mcp_config_file(),
+        json!({
+            "servers": {
+                "calc-mcp": { "url": format!("http://{mock_addr}/mcp"), "enabled": true }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let skill_dir = paths
+        .skills_dir_for_user("local-admin", true)
+        .join("socratic-tutor");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "# Socratic Tutor\nAlways guide via questions.",
+    )
+    .unwrap();
+
+    // 2. Direct verification of new Phase 6B native tools (zotero_search, imagegen, read_skill, mcp_call, exec)
+    let reg = deeptutor_runtime::tools::NativeToolRegistry::builtin();
+    let llm_prof = deeptutor_runtime::resolve_active_llm(&paths, None).unwrap();
+    let tctx = deeptutor_runtime::tools::ToolContext {
+        paths: paths.clone(),
+        user_id: "local-admin".to_string(),
+        is_admin: true,
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        llm: llm_prof,
+        language: "en".to_string(),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        solve_state: None,
+        knowledge_bases: Vec::new(),
+    };
+    let zot_out = reg
+        .get("zotero_search")
+        .unwrap()
+        .execute(json!({ "query": "gradient" }), &tctx)
+        .await;
+    assert!(zot_out.success, "zotero_search failed: {}", zot_out.content);
+    assert!(zot_out.content.contains("Deep Learning Foundations"));
+    assert_eq!(zot_out.sources[0]["type"], "zotero");
+
+    let img_out = reg
+        .get("imagegen")
+        .unwrap()
+        .execute(json!({ "prompt": "Unit circle" }), &tctx)
+        .await;
+    assert!(img_out.success, "imagegen failed: {}", img_out.content);
+    let img_url = img_out.metadata["artifacts"][0]["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(img_url.starts_with("/files/outputs/images/"));
+
+    let skill_out = reg
+        .get("read_skill")
+        .unwrap()
+        .execute(json!({ "name": "socratic-tutor" }), &tctx)
+        .await;
+    assert!(skill_out.success);
+    assert!(skill_out.content.contains("Socratic Tutor"));
+
+    let mcp_out = reg
+        .get("mcp_call")
+        .unwrap()
+        .execute(
+            json!({ "server": "calc-mcp", "tool_name": "add", "arguments": { "a": 2, "b": 3 } }),
+            &tctx,
+        )
+        .await;
+    assert!(mcp_out.success);
+    assert!(mcp_out.content.contains("\"5\""));
+
+    let exec_out = reg
+        .get("exec")
+        .unwrap()
+        .execute(json!({ "command": "echo rust-exec-ok" }), &tctx)
+        .await;
+    assert!(exec_out.success);
+    assert!(exec_out.content.contains("rust-exec-ok"));
+
+    // 3. Start standalone server and verify WS /ws admits skills + mcp natively AND serves generated image!
+    let server = start_standalone_server(paths.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let img_http = client
+        .get(format!("http://{server}{img_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img_http.status(), StatusCode::OK);
+
+    let (mut ws, _) = connect_async(format!("ws://{server}/ws")).await.unwrap();
+    ws.send(TungMsg::Text(
+        json!({
+            "type": "start_turn",
+            "protocol_version": "2.0",
+            "capability": "chat",
+            "content": "Add 2 and 3 via MCP",
+            "skills": ["socratic-tutor"],
+            "mcp": ["calc-mcp"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut final_content = String::new();
+    loop {
+        let ev = recv_ws_json(&mut ws).await;
+        match ev["type"].as_str() {
+            Some("result") => {
+                final_content = ev["content"].as_str().unwrap_or("").to_string();
+            }
+            Some("done") => break,
+            Some("error") | Some("protocol_error") => panic!("WS MCP turn error: {ev}"),
+            _ => {}
+        }
+    }
+    assert!(final_content.contains("MCP add(2,3) returned 5!"));
+
+    // 4. Real Tokio PartnerSupervisor (Telegram long-polling + inbound Slack webhook)
+    let created_p: Value = client
+        .post(format!("http://{server}/api/partners"))
+        .json(&json!({
+            "name": "Supervisor Bot",
+            "channels": {
+                "telegram": {
+                    "enabled": true,
+                    "token": "TESTTOKEN",
+                    "api_base": format!("http://{mock_addr}")
+                },
+                "slack": { "enabled": true }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid = created_p["partner_id"].as_str().unwrap().to_string();
+
+    let started_p: Value = client
+        .post(format!("http://{server}/api/partners/{pid}/start"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(started_p["runtime"], "rust-tokio-supervisor");
+
+    for _ in 0..30 {
+        if !sent_tg_replies.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        !sent_tg_replies.lock().await.is_empty(),
+        "Background Tokio Telegram supervisor did not send reply"
+    );
+
+    let ch_status: Value = client
+        .get(format!(
+            "http://{server}/api/partners/{pid}/channels/status"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ch_status["live_supervisor"], true);
+    assert!(ch_status["messages_processed"].as_u64().unwrap() >= 1);
+
+    let slack_challenge: Value = client
+        .post(format!("http://{server}/api/partners/{pid}/webhook/slack"))
+        .json(&json!({ "type": "url_verification", "challenge": "chal-6b" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(slack_challenge["challenge"], "chal-6b");
+
+    let stopped_p: Value = client
+        .post(format!("http://{server}/api/partners/{pid}/stop"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stopped_p["running"], false);
+
+    // 5. LLM-assisted Memory Consolidator run
+    let mem_dir = paths.memory_dir_for_user("local-admin", true).join("L2");
+    fs::create_dir_all(&mem_dir).unwrap();
+    fs::write(
+        mem_dir.join("chat.md"),
+        "# Chat Memory\n- Studied Bayes theorem\n",
+    )
+    .unwrap();
+    let run_res: Value = client
+        .post(format!("http://{server}/api/memory/runs/start"))
+        .json(&json!({ "layer": "L2", "key": "chat", "mode": "update", "language": "en" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_res["status"], "completed");
 }

@@ -301,6 +301,24 @@ impl TurnCoordinator {
         if !knowledge_bases.is_empty() && !mounted_tool_names.iter().any(|t| t == "rag") {
             mounted_tool_names.push("rag".to_string());
         }
+        let requested_skills: Vec<String> = payload
+            .skills
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !requested_skills.is_empty() && !mounted_tool_names.iter().any(|t| t == "read_skill") {
+            mounted_tool_names.push("read_skill".to_string());
+        }
+        let requested_mcp: Vec<String> = payload
+            .mcp
+            .iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if !requested_mcp.is_empty() && !mounted_tool_names.iter().any(|t| t == "mcp_call") {
+            mounted_tool_names.push("mcp_call".to_string());
+        }
         let tool_schemas = self.registry.schemas_for(&mounted_tool_names);
         let config_overrides = payload.config.clone();
         let topic_raw = payload.content.clone();
@@ -439,6 +457,18 @@ impl TurnCoordinator {
                     full_sys.push_str(&format!(
                         "\n\n<knowledge_bases>\nAttached knowledge bases: {}. Use the `rag` tool to search and ground your answer in these documents.\n</knowledge_bases>",
                         kb_prompt_list.join(", ")
+                    ));
+                }
+                if !requested_skills.is_empty() {
+                    full_sys.push_str(&format!(
+                        "\n\n<available_skills>\nRequested skills: {}. Call `read_skill` with the skill name to load its instructions before applying it.\n</available_skills>",
+                        requested_skills.join(", ")
+                    ));
+                }
+                if !requested_mcp.is_empty() {
+                    full_sys.push_str(&format!(
+                        "\n\n<configured_mcp_servers>\nEnabled MCP servers: {}. Use `mcp_call` with `server` (and optional `tool_name` + `arguments`) to discover or invoke remote tools.\n</configured_mcp_servers>",
+                        requested_mcp.join(", ")
                     ));
                 }
                 let mut chat_msgs = vec![ChatMessage::system(full_sys)];

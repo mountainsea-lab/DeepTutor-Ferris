@@ -12,8 +12,9 @@ use std::fs;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use deeptutor_config::RuntimePaths;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -36,6 +37,13 @@ pub const NATIVE_TOOL_NAMES: &[&str] = &[
     "solve_plan",
     "solve_finish_step",
     "solve_replan",
+    "zotero_search",
+    "geogebra_analysis",
+    "imagegen",
+    "videogen",
+    "exec",
+    "read_skill",
+    "mcp_call",
 ];
 
 pub fn is_native_tool_name(name: &str) -> bool {
@@ -152,6 +160,13 @@ impl NativeToolRegistry {
                 Arc::new(SolvePlanTool),
                 Arc::new(SolveFinishStepTool),
                 Arc::new(SolveReplanTool),
+                Arc::new(ZoteroSearchTool),
+                Arc::new(GeoGebraAnalysisTool),
+                Arc::new(ImageGenTool),
+                Arc::new(VideoGenTool),
+                Arc::new(ExecTool),
+                Arc::new(ReadSkillTool),
+                Arc::new(McpCallTool),
             ],
         }
     }
@@ -1727,6 +1742,837 @@ impl NativeTool for SolveReplanTool {
                 content: payload.to_string(),
                 sources: Vec::new(),
                 metadata: json!({ "solve_replan": payload }),
+                success: true,
+                pause_for_user: None,
+            }
+        })
+    }
+}
+
+// ── 13. zotero_search (Phase 6B) ────────────────────────────────────
+
+struct ZoteroSearchTool;
+
+impl NativeTool for ZoteroSearchTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "zotero_search".to_string(),
+            description: "Search a configured Zotero reference library via Zotero Web API v3."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query for Zotero items" },
+                    "max_results": { "type": "integer", "default": 5 }
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxToolFuture<'a> {
+        Box::pin(async move {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if query.is_empty() {
+                return ToolOutput::err("zotero_search requires a non-empty `query`.");
+            }
+            let max_results = args
+                .get("max_results")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .clamp(1, 20);
+
+            let integrations: Value =
+                fs::read_to_string(ctx.paths.settings_dir().join("integrations.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_else(|| json!({}));
+            let zcfg = integrations.get("zotero").cloned().unwrap_or(json!({}));
+            let api_base = std::env::var("DEEPTUTOR_ZOTERO_API_BASE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    zcfg.get("api_base")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "https://api.zotero.org".to_string());
+            let api_key = std::env::var("ZOTERO_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    zcfg.get("api_key")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_default();
+            let library_id = std::env::var("ZOTERO_LIBRARY_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    zcfg.get("library_id")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_default();
+            let library_type = std::env::var("ZOTERO_LIBRARY_TYPE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    zcfg.get("library_type")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "user".to_string());
+
+            if library_id.trim().is_empty() {
+                return ToolOutput::err(
+                    "Zotero is not configured (set `zotero.library_id` and `zotero.api_key` in integrations.json).",
+                );
+            }
+            let prefix = if library_type.eq_ignore_ascii_case("group") {
+                "groups"
+            } else {
+                "users"
+            };
+            let url = format!(
+                "{}/{prefix}/{}/items",
+                api_base.trim_end_matches('/'),
+                library_id.trim()
+            );
+            let mut req = ctx.http.get(&url).query(&[
+                ("q", query.as_str()),
+                ("limit", &max_results.to_string()),
+                ("format", "json"),
+            ]);
+            if !api_key.trim().is_empty() {
+                req = req.header("Zotero-API-Key", api_key.trim());
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => return ToolOutput::err(format!("Zotero request failed: {err}")),
+            };
+            if !resp.status().is_success() {
+                return ToolOutput::err(format!("Zotero API HTTP {}", resp.status().as_u16()));
+            }
+            let items: Vec<Value> = resp.json().await.unwrap_or_default();
+            if items.is_empty() {
+                return ToolOutput::ok(format!("No Zotero items found for '{query}'."));
+            }
+            let mut lines = Vec::new();
+            let mut sources = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                let data = item.get("data").unwrap_or(item);
+                let title = data
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled");
+                let year = data
+                    .get("date")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(4)
+                    .collect::<String>();
+                let url_val = data.get("url").and_then(Value::as_str).unwrap_or("");
+                let key = item
+                    .get("key")
+                    .or_else(|| data.get("key"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let creators: Vec<String> = data
+                    .get("creators")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| {
+                                let last = c.get("lastName").and_then(Value::as_str).unwrap_or("");
+                                let first =
+                                    c.get("firstName").and_then(Value::as_str).unwrap_or("");
+                                let full = format!("{first} {last}").trim().to_string();
+                                if full.is_empty() { None } else { Some(full) }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let abstract_note = data
+                    .get("abstractNote")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                lines.push(format!(
+                    "{}. **{}** ({}) — {}\n   {}",
+                    idx + 1,
+                    title,
+                    year,
+                    creators.join(", "),
+                    truncate_chars(abstract_note, 220)
+                ));
+                sources.push(json!({
+                    "type": "zotero",
+                    "item_key": key,
+                    "title": title,
+                    "authors": creators,
+                    "year": year,
+                    "url": url_val,
+                }));
+            }
+            ToolOutput {
+                content: lines.join("\n"),
+                sources,
+                metadata: json!({ "query": query }),
+                success: true,
+                pause_for_user: None,
+            }
+        })
+    }
+}
+
+// ── 14. geogebra_analysis (Phase 6B) ────────────────────────────────
+
+struct GeoGebraAnalysisTool;
+
+impl NativeTool for GeoGebraAnalysisTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "geogebra_analysis".to_string(),
+            description:
+                "Translate a mathematical or geometric problem into executable GeoGebra Classic commands."
+                    .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "problem": { "type": "string", "description": "Geometry or algebra problem description" }
+                },
+                "required": ["problem"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxToolFuture<'a> {
+        Box::pin(async move {
+            let problem = args
+                .get("problem")
+                .or_else(|| args.get("query"))
+                .or_else(|| args.get("prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if problem.is_empty() {
+                return ToolOutput::err("geogebra_analysis requires a non-empty `problem`.");
+            }
+            let messages = vec![
+                ChatMessage::system(
+                    "You are a GeoGebra Classic expert. Output valid GeoGebra commands as a JSON object \
+                     {\"commands\": [\"...\"], \"explanation\": \"...\"} with no extra prose.",
+                ),
+                ChatMessage::user(problem.clone()),
+            ];
+            let raw = match complete_text(&ctx.http, &ctx.llm, &messages, ctx.cancel.clone()).await
+            {
+                Ok((text, _usage)) => text,
+                Err(err) => return ToolOutput::err(format!("geogebra_analysis LLM error: {err}")),
+            };
+            let parsed = serde_json::from_str::<Value>(raw.trim()).ok();
+            let commands = parsed
+                .as_ref()
+                .and_then(|v| v.get("commands"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            ToolOutput {
+                content: raw,
+                sources: Vec::new(),
+                metadata: json!({ "geogebra_commands": commands, "problem": problem }),
+                success: true,
+                pause_for_user: None,
+            }
+        })
+    }
+}
+
+// ── 15. imagegen (Phase 6B) ─────────────────────────────────────────
+
+fn resolve_media_service_endpoint(
+    paths: &RuntimePaths,
+    service: &str,
+    env_override: &str,
+    fallback_llm: &ResolvedLlmProfile,
+) -> (String, String, String) {
+    if let Ok(env_url) = std::env::var(env_override)
+        && !env_url.trim().is_empty()
+    {
+        return (
+            env_url.trim().trim_end_matches('/').to_string(),
+            fallback_llm.api_key.clone(),
+            if service == "imagegen" {
+                "gpt-image-1".to_string()
+            } else {
+                "sora-2".to_string()
+            },
+        );
+    }
+    let catalog: Value = fs::read_to_string(paths.settings_dir().join("model_catalog.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    let active_pid = catalog
+        .pointer(&format!("/services/{service}/active_profile_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let active_mid = catalog
+        .pointer(&format!("/services/{service}/active_model_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(prof) = catalog
+        .pointer(&format!("/services/{service}/profiles"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(active_pid))
+                .or_else(|| arr.first())
+        })
+    {
+        let base = prof
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let key = prof
+            .get("api_key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let model = prof
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|m| m.get("id").and_then(Value::as_str) == Some(active_mid))
+                    .or_else(|| arr.first())
+            })
+            .and_then(|m| m.get("model").or_else(|| m.get("id")))
+            .and_then(Value::as_str)
+            .unwrap_or(if service == "imagegen" {
+                "gpt-image-1"
+            } else {
+                "sora-2"
+            })
+            .to_string();
+        if !base.is_empty() {
+            return (base, key, model);
+        }
+    }
+    (
+        fallback_llm.base_url.trim_end_matches('/').to_string(),
+        fallback_llm.api_key.clone(),
+        if service == "imagegen" {
+            "gpt-image-1".to_string()
+        } else {
+            "sora-2".to_string()
+        },
+    )
+}
+
+struct ImageGenTool;
+
+impl NativeTool for ImageGenTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "imagegen".to_string(),
+            description: "Generate an educational image/diagram via an OpenAI-compatible image generation endpoint."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Visual description of the image to generate" },
+                    "size": { "type": "string", "default": "1024x1024" }
+                },
+                "required": ["prompt"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxToolFuture<'a> {
+        Box::pin(async move {
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                return ToolOutput::err("imagegen requires a non-empty `prompt`.");
+            }
+            let size = args
+                .get("size")
+                .and_then(Value::as_str)
+                .unwrap_or("1024x1024");
+            let (base_url, api_key, model) = resolve_media_service_endpoint(
+                &ctx.paths,
+                "imagegen",
+                "DEEPTUTOR_IMAGEGEN_BASE_URL",
+                &ctx.llm,
+            );
+            if base_url.is_empty() {
+                return ToolOutput::err("No imagegen provider base_url configured.");
+            }
+            let mut req = ctx
+                .http
+                .post(format!("{base_url}/images/generations"))
+                .json(&json!({
+                    "model": model,
+                    "prompt": prompt,
+                    "size": size,
+                    "n": 1,
+                    "response_format": "b64_json",
+                }));
+            if !api_key.is_empty() {
+                req = req.bearer_auth(&api_key);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => return ToolOutput::err(format!("imagegen request failed: {err}")),
+            };
+            if !resp.status().is_success() {
+                return ToolOutput::err(format!("imagegen HTTP {}", resp.status().as_u16()));
+            }
+            let body: Value = resp.json().await.unwrap_or(json!({}));
+            let first = body.pointer("/data/0").cloned().unwrap_or(json!({}));
+            let bytes = if let Some(b64) = first.get("b64_json").and_then(Value::as_str) {
+                match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                    Ok(b) => b,
+                    Err(err) => return ToolOutput::err(format!("Invalid image base64: {err}")),
+                }
+            } else if let Some(img_url) = first.get("url").and_then(Value::as_str) {
+                match ctx.http.get(img_url).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        r.bytes().await.unwrap_or_default().to_vec()
+                    }
+                    Ok(r) => {
+                        return ToolOutput::err(format!(
+                            "Failed downloading generated image (HTTP {})",
+                            r.status().as_u16()
+                        ));
+                    }
+                    Err(err) => return ToolOutput::err(format!("Image download error: {err}")),
+                }
+            } else {
+                return ToolOutput::err("Image provider returned neither `b64_json` nor `url`.");
+            };
+
+            let id = &Uuid::new_v4().simple().to_string()[..12];
+            let fname = format!("img_{id}.png");
+            let out_dir = ctx
+                .paths
+                .user_workspace_root(&ctx.user_id, ctx.is_admin)
+                .join("user")
+                .join("outputs")
+                .join("images");
+            if let Err(err) = fs::create_dir_all(&out_dir) {
+                return ToolOutput::err(format!("Could not create outputs/images dir: {err}"));
+            }
+            if let Err(err) = fs::write(out_dir.join(&fname), &bytes) {
+                return ToolOutput::err(format!("Could not save generated image: {err}"));
+            }
+            let rel_url = format!("/files/outputs/images/{fname}");
+            ToolOutput {
+                content: format!("Generated image saved at `{rel_url}`.\n\n![{prompt}]({rel_url})"),
+                sources: Vec::new(),
+                metadata: json!({
+                    "artifacts": [{
+                        "type": "image",
+                        "filename": fname,
+                        "url": rel_url,
+                        "bytes": bytes.len(),
+                    }]
+                }),
+                success: true,
+                pause_for_user: None,
+            }
+        })
+    }
+}
+
+// ── 16. videogen (Phase 6B) ─────────────────────────────────────────
+
+struct VideoGenTool;
+
+impl NativeTool for VideoGenTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "videogen".to_string(),
+            description:
+                "Generate a short educational video via a configured video generation endpoint."
+                    .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Description of the video to generate" },
+                    "duration_seconds": { "type": "integer", "default": 5 }
+                },
+                "required": ["prompt"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxToolFuture<'a> {
+        Box::pin(async move {
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                return ToolOutput::err("videogen requires a non-empty `prompt`.");
+            }
+            let duration = args
+                .get("duration_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .clamp(2, 30);
+            let (base_url, api_key, model) = resolve_media_service_endpoint(
+                &ctx.paths,
+                "videogen",
+                "DEEPTUTOR_VIDEOGEN_BASE_URL",
+                &ctx.llm,
+            );
+            if base_url.is_empty() {
+                return ToolOutput::err("No videogen provider base_url configured.");
+            }
+            let mut req = ctx
+                .http
+                .post(format!("{base_url}/videos/generations"))
+                .json(&json!({
+                    "model": model,
+                    "prompt": prompt,
+                    "duration": duration,
+                }));
+            if !api_key.is_empty() {
+                req = req.bearer_auth(&api_key);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => return ToolOutput::err(format!("videogen request failed: {err}")),
+            };
+            if !resp.status().is_success() {
+                return ToolOutput::err(format!("videogen HTTP {}", resp.status().as_u16()));
+            }
+            let body: Value = resp.json().await.unwrap_or(json!({}));
+            if let Some(vid_url) = body
+                .pointer("/data/0/url")
+                .or_else(|| body.get("url"))
+                .and_then(Value::as_str)
+            {
+                return ToolOutput {
+                    content: format!("Generated video ready: {vid_url}"),
+                    sources: Vec::new(),
+                    metadata: json!({
+                        "artifacts": [{ "type": "video", "url": vid_url, "prompt": prompt }]
+                    }),
+                    success: true,
+                    pause_for_user: None,
+                };
+            }
+            let job_id = body
+                .get("id")
+                .or_else(|| body.get("job_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("queued");
+            ToolOutput {
+                content: format!("Video generation job `{job_id}` submitted."),
+                sources: Vec::new(),
+                metadata: json!({ "job_id": job_id, "response": body }),
+                success: true,
+                pause_for_user: None,
+            }
+        })
+    }
+}
+
+// ── 17. exec (Policy-Gated, Timeout-Bounded Shell Tool — Phase 6B) ──
+
+struct ExecTool;
+
+impl NativeTool for ExecTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "exec".to_string(),
+            description:
+                "Run a short, timeout-bounded command in the workspace (admin/policy-gated)."
+                    .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to execute" },
+                    "timeout_seconds": { "type": "integer", "default": 10 }
+                },
+                "required": ["command"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxToolFuture<'a> {
+        Box::pin(async move {
+            let allowed = ctx.is_admin
+                || std::env::var("DEEPTUTOR_ENABLE_EXEC").is_ok_and(|v| v.trim() == "1");
+            if !allowed {
+                return ToolOutput::err("`exec` tool is disabled for non-admin accounts.");
+            }
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if command.is_empty() {
+                return ToolOutput::err("exec requires a non-empty `command`.");
+            }
+            let timeout_secs = args
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 15);
+            let mut cmd = if cfg!(windows) {
+                let mut c = tokio::process::Command::new("powershell");
+                c.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
+                c
+            } else {
+                let mut c = tokio::process::Command::new("sh");
+                c.args(["-c", &command]);
+                c
+            };
+            cmd.current_dir(&ctx.paths.home);
+            let run = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await;
+            match run {
+                Ok(Ok(out)) => {
+                    let code = out.status.code().unwrap_or(-1);
+                    let stdout = truncate_chars(&String::from_utf8_lossy(&out.stdout), 12_000);
+                    let stderr = truncate_chars(&String::from_utf8_lossy(&out.stderr), 4_000);
+                    let content = if stderr.is_empty() {
+                        format!("exit_code={code}\n{stdout}")
+                    } else {
+                        format!("exit_code={code}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+                    };
+                    ToolOutput {
+                        content,
+                        sources: Vec::new(),
+                        metadata: json!({ "exit_code": code }),
+                        success: out.status.success(),
+                        pause_for_user: None,
+                    }
+                }
+                Ok(Err(err)) => ToolOutput::err(format!("exec spawn error: {err}")),
+                Err(_) => ToolOutput::err(format!("exec timed out after {timeout_secs}s")),
+            }
+        })
+    }
+}
+
+// ── 18. read_skill (Dynamic SKILL.md Loader — Phase 6B) ─────────────
+
+struct ReadSkillTool;
+
+impl NativeTool for ReadSkillTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "read_skill".to_string(),
+            description: "Load the full SKILL.md instructions for an installed skill by name."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill slug name" }
+                },
+                "required": ["name"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxToolFuture<'a> {
+        Box::pin(async move {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+                return ToolOutput::err("Invalid skill name.");
+            }
+            let candidates = [
+                ctx.paths
+                    .skills_dir_for_user(&ctx.user_id, ctx.is_admin)
+                    .join(&name)
+                    .join("SKILL.md"),
+                ctx.paths
+                    .skills_dir_for_user("local-admin", true)
+                    .join(&name)
+                    .join("SKILL.md"),
+                ctx.paths
+                    .runtime_state_dir_for_user(&ctx.user_id, ctx.is_admin)
+                    .join("skills")
+                    .join(&name)
+                    .join("SKILL.md"),
+            ];
+            for path in candidates {
+                if path.is_file()
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    return ToolOutput {
+                        content: truncate_chars(&text, 24_000),
+                        sources: Vec::new(),
+                        metadata: json!({ "skill": name, "path": path.display().to_string() }),
+                        success: true,
+                        pause_for_user: None,
+                    };
+                }
+            }
+            ToolOutput::err(format!("Skill `{name}` not found."))
+        })
+    }
+}
+
+// ── 19. mcp_call (Streamable-HTTP MCP tools/list & tools/call — Phase 6B) ──
+
+struct McpCallTool;
+
+fn resolve_mcp_server(
+    paths: &RuntimePaths,
+    user_id: &str,
+    is_admin: bool,
+    server_name: &str,
+) -> Option<Value> {
+    let files = [
+        paths
+            .runtime_state_dir_for_user(user_id, is_admin)
+            .join("space_mcp")
+            .join("servers.json"),
+        paths.mcp_config_file(),
+        paths.settings_dir().join("mcp.json"),
+    ];
+    for file in files {
+        let Ok(raw) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let servers = val
+            .get("servers")
+            .or_else(|| val.get("mcpServers"))
+            .unwrap_or(&val);
+        if let Some(cfg) = servers.get(server_name).filter(|v| v.is_object()) {
+            return Some(cfg.clone());
+        }
+    }
+    None
+}
+
+impl NativeTool for McpCallTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "mcp_call".to_string(),
+            description:
+                "List or invoke tools on a configured remote Streamable-HTTP MCP server via JSON-RPC 2.0."
+                    .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Configured MCP server name" },
+                    "tool_name": { "type": "string", "description": "Remote MCP tool name (omit to run tools/list)" },
+                    "arguments": { "type": "object", "description": "JSON arguments for tools/call" }
+                },
+                "required": ["server"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxToolFuture<'a> {
+        Box::pin(async move {
+            let server = args
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if server.is_empty() {
+                return ToolOutput::err("mcp_call requires a non-empty `server` name.");
+            }
+            let Some(cfg) = resolve_mcp_server(&ctx.paths, &ctx.user_id, ctx.is_admin, &server)
+            else {
+                return ToolOutput::err(format!("MCP server `{server}` is not configured."));
+            };
+            let url = cfg
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                return ToolOutput::err(format!(
+                    "MCP server `{server}` has no HTTP `url` configured."
+                ));
+            }
+            let tool_name = args
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let rpc_body = if tool_name.is_empty() {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/list",
+                    "params": {}
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": args.get("arguments").cloned().unwrap_or_else(|| json!({}))
+                    }
+                })
+            };
+            let mut req = ctx.http.post(&url).json(&rpc_body);
+            if let Some(headers) = cfg.get("headers").and_then(Value::as_object) {
+                for (k, v) in headers {
+                    if let Some(val_str) = v.as_str() {
+                        req = req.header(k.as_str(), val_str);
+                    }
+                }
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => return ToolOutput::err(format!("MCP server `{server}` error: {err}")),
+            };
+            if !resp.status().is_success() {
+                return ToolOutput::err(format!(
+                    "MCP server `{server}` returned HTTP {}",
+                    resp.status().as_u16()
+                ));
+            }
+            let val: Value = resp.json().await.unwrap_or(json!({}));
+            if let Some(err) = val.get("error") {
+                return ToolOutput::err(format!("MCP JSON-RPC error: {err}"));
+            }
+            let result = val.get("result").cloned().unwrap_or(val);
+            ToolOutput {
+                content: serde_json::to_string_pretty(&result).unwrap_or_default(),
+                sources: Vec::new(),
+                metadata: json!({ "mcp_server": server, "tool_name": tool_name }),
                 success: true,
                 pause_for_user: None,
             }
