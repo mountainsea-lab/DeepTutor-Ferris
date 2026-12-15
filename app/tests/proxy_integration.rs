@@ -532,10 +532,38 @@ async fn exposes_front_door_status_and_dual_mode_boundaries() {
         .await
         .unwrap();
     assert_eq!(status["service"], "deeptutor-server");
-    assert_eq!(status["phase"], "phase-5c-reading-books-semantic-chunker");
+    assert_eq!(status["phase"], "phase-5d-kb-graph-cowriter-memory-plugins");
     assert_eq!(status["mode"], "external_upstream");
     assert_eq!(status["permanent_boundaries"], 4);
     assert_eq!(status["replaceable_modules"], 15);
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "GET /api/knowledge-bases/{kb_name}/graph")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/documents/actions/edit-react")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/memory/runs/start")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "GET /api/space/mcp/servers")
+    );
     assert!(
         status["native_routes"]
             .as_array()
@@ -7815,4 +7843,909 @@ async fn handles_phase5c_standalone_ws_books_and_immersive_reading_capability_tu
         }
     }
     assert!(reply.contains("posterior probability updates the prior"));
+}
+
+#[tokio::test]
+async fn handles_phase5d_standalone_kb_petgraph_chunks_3way_hybrid_pipelines_and_connectors() {
+    let home = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(home.path());
+    let server = start_standalone_server(paths).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Create a KB and upload rich technical Markdown for petgraph & 3-way hybrid retrieval
+    let form = reqwest::multipart::Form::new()
+        .text("name", "ml-graph-kb")
+        .text("description", "Transformer & Attention Notes")
+        .part(
+            "files",
+            reqwest::multipart::Part::bytes(
+                b"# Transformer Architecture\n\n\
+                  The \"Transformer\" architecture uses \"Self-Attention\" and \"Positional Encoding\" to model sequence dependencies.\n\n\
+                  ## Attention Mechanism\n\n\
+                  \"Self-Attention\" computes scaled dot-product weights over Query, Key, and Value matrices, then applies \"LayerNorm\" and residual connections.\n\n\
+                  ## Training\n\n\
+                  \"LayerNorm\" stabilizes gradients during \"Backpropagation\" in deep neural networks.\n"
+                    .to_vec(),
+            )
+            .file_name("transformer.md")
+            .mime_str("text/markdown")
+            .unwrap(),
+        );
+    let created = client
+        .post(format!("http://{server}/api/knowledge-bases"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+
+    // 2. Proxy-safe KB list alias
+    let list_alias: Value = client
+        .get(format!("http://{server}/api/knowledge-bases/list"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        list_alias
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["name"] == "ml-graph-kb")
+    );
+
+    // 3. Reindex -> syncs HybridRagIndex AND builds petgraph KnowledgeGraph
+    let reindex: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/reindex"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reindex["status"], "completed");
+    assert!(reindex["chunks"].as_u64().unwrap() >= 1);
+    assert!(reindex["entities"].as_u64().unwrap() >= 3);
+
+    // 4. petgraph Knowledge Graph endpoints: graph, search, neighbors, BFS shortest path
+    let graph: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/graph"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(graph["entity_count"].as_u64().unwrap() >= 3);
+    assert!(graph["relationship_count"].as_u64().unwrap() >= 1);
+
+    let gsearch: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/graph/search?q=Transformer"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gsearch["count"].as_u64().unwrap() >= 1);
+
+    let neighbors: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/graph/neighbors/Self-Attention"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!neighbors["neighbors"].as_array().unwrap().is_empty());
+
+    let path_res: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/graph/path?from=Transformer&to=LayerNorm"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(path_res["found"].as_bool().unwrap());
+
+    // 5. Semantic chunks & 3-way hybrid-search (BM25 + TF-IDF cosine + petgraph expansion)
+    let chunks: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/chunks?q=Attention"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(chunks["total"].as_u64().unwrap() >= 1);
+
+    let hybrid: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/hybrid-search"
+        ))
+        .json(&json!({ "query": "Transformer Self-Attention LayerNorm", "top_k": 5 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hybrid["count"].as_u64().unwrap() >= 1);
+    assert_eq!(hybrid["engine"], "rust_3way_hybrid_bm25_tfidf_petgraph");
+
+    // 6. File preview-text, download, and move
+    let preview: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/file-preview-text/transformer.md"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(preview["text"].as_str().unwrap().contains("Self-Attention"));
+
+    let dl = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/files/transformer.md"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert!(
+        dl.text()
+            .await
+            .unwrap()
+            .contains("Transformer Architecture")
+    );
+
+    let mv = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/files/move"
+        ))
+        .json(&json!({ "source_path": "transformer.md", "target_folder": "chapters" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mv.status(), StatusCode::OK);
+
+    // 7. RAG providers, pipeline config, external connector, linked folders, GitHub & Web sources
+    let providers: Value = client
+        .get(format!("http://{server}/api/knowledge-bases/rag-providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!providers["providers"].as_array().unwrap().is_empty());
+
+    let put_cfg = client
+        .put(format!(
+            "http://{server}/api/knowledge-bases/rag-pipelines/lightrag/config"
+        ))
+        .json(&json!({ "top_k": 12, "chunk_size": 800 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_cfg.status(), StatusCode::OK);
+
+    let ext_kb: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/connect-obsidian"
+        ))
+        .json(&json!({ "name": "my-vault", "vault_path": "/tmp/vault" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ext_kb["ok"], true);
+    assert_eq!(ext_kb["name"], "my-vault");
+
+    let gh: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/github-source"
+        ))
+        .json(&json!({ "repo_url": "https://github.com/HKUDS/DeepTutor", "branch": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gh_id = gh["id"].as_str().unwrap().to_string();
+    let gh_list: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/github-sources"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gh_list.as_array().unwrap().len(), 1);
+    let gh_del = client
+        .delete(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/github-source/{gh_id}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gh_del.status(), StatusCode::OK);
+
+    let web_src: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/web-source"
+        ))
+        .json(&json!({ "url": "https://docs.rs/petgraph" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let web_id = web_src["id"].as_str().unwrap().to_string();
+    let sched: Value = client
+        .put(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/web-source/{web_id}/schedule"
+        ))
+        .json(&json!({ "auto_sync_enabled": true, "sync_interval_hours": 12 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sched["sync_interval_hours"], 12);
+
+    // 8. Native WS /ws/knowledge-bases/{kb_name}/progress
+    let (mut pws, _) = connect_async(format!(
+        "ws://{server}/ws/knowledge-bases/ml-graph-kb/progress"
+    ))
+    .await
+    .unwrap();
+    let snap = recv_ws_json(&mut pws).await;
+    assert_eq!(snap["kb_name"], "ml-graph-kb");
+}
+
+#[tokio::test]
+async fn handles_phase5d_standalone_cowriter_ai_suggestions_backlinks_clips_review_and_memory_consolidator()
+ {
+    let home = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(home.path());
+    let server = start_standalone_server(paths).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Create two Co-Writer documents (doc1 with flashcards, doc2 linking to doc1)
+    let doc1: Value = client
+        .post(format!("http://{server}/api/documents"))
+        .json(&json!({
+            "title": "Linear Algebra Cards",
+            "content": "# Linear Algebra\nEigenvalue :: Scalar lambda satisfying Av = lambda v\nQ: What is a basis?\nA: A linearly independent spanning set."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let doc1_id = doc1["id"].as_str().unwrap().to_string();
+
+    let doc2: Value = client
+        .post(format!("http://{server}/api/documents"))
+        .json(&json!({
+            "title": "Study Index",
+            "content": format!("See notes at /co-writer/{doc1_id} for details.")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let doc2_id = doc2["id"].as_str().unwrap().to_string();
+
+    // 2. Co-Writer AI actions: edit, edit-react, edit-react/stream (SSE), automark, history
+    let edit_res: Value = client
+        .post(format!("http://{server}/api/documents/actions/edit"))
+        .json(&json!({
+            "text": "First sentence here. Second sentence here. Third sentence here.",
+            "instruction": "Make it concise",
+            "action": "shorten"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let op_id = edit_res["operation_id"].as_str().unwrap().to_string();
+    assert!(!edit_res["edited_text"].as_str().unwrap().is_empty());
+
+    let react_stream = client
+        .post(format!(
+            "http://{server}/api/documents/actions/edit-react/stream"
+        ))
+        .json(&json!({
+            "selected_text": "Gradient descent optimizes loss functions.",
+            "instruction": "Polish this line",
+            "mode": "rewrite"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(react_stream.status(), StatusCode::OK);
+    let sse_text = react_stream.text().await.unwrap();
+    assert!(sse_text.contains("event: result"));
+
+    let automark: Value = client
+        .post(format!("http://{server}/api/documents/actions/automark"))
+        .json(&json!({ "text": "Entropy: measure of uncertainty\n**KL Divergence** measures distance" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(automark["marked_text"].as_str().unwrap().contains("<mark>"));
+
+    let hist: Value = client
+        .get(format!("http://{server}/api/documents/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hist["total"].as_u64().unwrap() >= 3);
+
+    let single_op: Value = client
+        .get(format!("http://{server}/api/documents/history/{op_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_op["id"], op_id);
+
+    // 3. Suggestions create -> list -> accept -> verify applied
+    let sug: Value = client
+        .post(format!("http://{server}/api/documents/{doc1_id}/suggestions"))
+        .json(&json!({
+            "operation": "insert",
+            "markdown": "## Spectral Theorem\nEvery symmetric matrix is orthogonally diagonalizable.",
+            "explanation": "Add key theorem"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sug_id = sug["id"].as_str().unwrap().to_string();
+    let accepted: Value = client
+        .post(format!(
+            "http://{server}/api/documents/{doc1_id}/suggestions/{sug_id}"
+        ))
+        .json(&json!({ "accept": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        accepted["content"]
+            .as_str()
+            .unwrap()
+            .contains("Spectral Theorem")
+    );
+
+    // 4. Backlinks, Clips, Asset Upload/Fetch, Flashcards Export & SM-2 Review, Threads
+    let backlinks: Value = client
+        .get(format!("http://{server}/api/documents/{doc1_id}/backlinks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        backlinks["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == doc2_id)
+    );
+
+    let clipped: Value = client
+        .post(format!("http://{server}/api/documents/{doc1_id}/clips"))
+        .json(&json!({
+            "title": "SVD Clip",
+            "markdown": "A = U Sigma V^T",
+            "source_url": "https://example.org/svd"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(clipped["content"].as_str().unwrap().contains("SVD Clip"));
+
+    let asset_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            .file_name("diagram.png")
+            .mime_str("image/png")
+            .unwrap(),
+    );
+    let asset_up: Value = client
+        .post(format!("http://{server}/api/documents/{doc1_id}/assets"))
+        .multipart(asset_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let asset_url = asset_up["url"].as_str().unwrap();
+    let asset_get = client
+        .get(format!("http://{server}{asset_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_get.status(), StatusCode::OK);
+
+    let anki = client
+        .get(format!(
+            "http://{server}/api/documents/{doc1_id}/flashcards/export"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(anki.contains("Eigenvalue\tScalar lambda"));
+
+    let due: Value = client
+        .get(format!("http://{server}/api/documents/review/due"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(due["cards"].as_array().unwrap().len() >= 2);
+    let first_card_id = due["cards"][0]["card_id"].as_str().unwrap().to_string();
+    let graded: Value = client
+        .post(format!("http://{server}/api/documents/{doc1_id}/review"))
+        .json(&json!({ "card_id": first_card_id, "remembered": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(graded["repetitions"], 1);
+
+    let thr = client
+        .post(format!("http://{server}/api/documents/{doc1_id}/threads"))
+        .json(&json!({
+            "session_id": "sess_cw_01",
+            "block_id": "blk_1",
+            "quote": "Eigenvalue",
+            "origin": "ask"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(thr.status(), StatusCode::OK);
+    let thr_del: Value = client
+        .delete(format!(
+            "http://{server}/api/documents/{doc1_id}/threads/sess_cw_01"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(thr_del["deleted"], true);
+
+    // 5. Memory Consolidator: apply ops, lines, dedup run, SSE events, undo, settings, snapshots
+    let apply: Value = client
+        .post(format!("http://{server}/api/memory/doc/L2/chat/apply"))
+        .json(&json!({
+            "ops": [
+                { "op": "add", "text": "Prefers visual proofs" },
+                { "op": "add", "text": "Prefers visual proofs" },
+                { "op": "add", "text": "Studying linear algebra" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(apply["accepted"], true);
+
+    let lines: Value = client
+        .get(format!("http://{server}/api/memory/doc/L2/chat/lines"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(lines["lines"].as_array().unwrap().len() >= 3);
+
+    let run: Value = client
+        .post(format!("http://{server}/api/memory/runs/start"))
+        .json(&json!({ "layer": "L2", "key": "chat", "mode": "dedup" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["undo_count"], 1);
+
+    let run_sse = client
+        .get(format!(
+            "http://{server}/api/memory/runs/{run_id}/events?since=0"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(run_sse.contains("dedup_result"));
+
+    let undo: Value = client
+        .post(format!("http://{server}/api/memory/runs/{run_id}/undo"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undo["undone"], true);
+    assert_eq!(undo["undo_count"], 0);
+
+    let put_ms: Value = client
+        .put(format!("http://{server}/api/memory/settings"))
+        .json(&json!({ "auto_consolidate": true, "default_budget": 30 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_ms["auto_consolidate"], true);
+    assert_eq!(put_ms["default_budget"], 30);
+
+    let snap_ref: Value = client
+        .post(format!(
+            "http://{server}/api/memory/snapshot/cowriter/refresh"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_ref["changes"].as_array().unwrap().len(), 2);
+
+    let snap_changes: Value = client
+        .get(format!(
+            "http://{server}/api/memory/snapshot/cowriter/changes"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_changes["changes"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn handles_phase5d_standalone_plugins_lifecycle_skills_hub_space_mcp_and_cli_apps() {
+    let home = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(home.path());
+    let server = start_standalone_server(paths).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Plugins full lifecycle: install v1.0.0 -> upgrade v1.1.0 -> approve -> enable -> serve sandboxed page -> rollback -> uninstall
+    let p_cat: Value = client
+        .get(format!("http://{server}/api/plugins/catalog"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!p_cat["entries"].as_array().unwrap().is_empty());
+
+    let inst1: Value = client
+        .post(format!(
+            "http://{server}/api/plugins/deeptutor-math-workbench/install"
+        ))
+        .json(&json!({ "version": "1.0.0" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inst1["version"], "1.0.0");
+
+    let inst2: Value = client
+        .post(format!(
+            "http://{server}/api/plugins/deeptutor-math-workbench/install"
+        ))
+        .json(&json!({ "version": "1.1.0" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inst2["action"], "upgrade");
+    let digest = inst2["snapshot_digest"].as_str().unwrap().to_string();
+
+    let appr: Value = client
+        .post(format!(
+            "http://{server}/api/plugins/deeptutor-math-workbench/approve"
+        ))
+        .json(&json!({ "snapshot_digest": digest }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(appr["approved"], true);
+
+    let en: Value = client
+        .post(format!(
+            "http://{server}/api/plugins/deeptutor-math-workbench/enable"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(en["status"], "enabled");
+
+    let page_resp = client
+        .get(format!(
+            "http://{server}/api/plugins/deeptutor-math-workbench/pages/scratchpad/"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page_resp.status(), StatusCode::OK);
+    assert!(page_resp.headers().contains_key("content-security-policy"));
+    assert!(page_resp.text().await.unwrap().contains("Math Scratchpad"));
+
+    let rb: Value = client
+        .post(format!(
+            "http://{server}/api/plugins/deeptutor-math-workbench/rollback"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rb["version"], "1.0.0");
+
+    let uninst: Value = client
+        .delete(format!(
+            "http://{server}/api/plugins/deeptutor-math-workbench/installation"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(uninst["action"], "uninstall");
+
+    // 2. Skills Hub browse, detail, install -> verify readable via GET /api/skills/{name}
+    let hub_cat: Value = client
+        .get(format!("http://{server}/api/skills/hub/catalog?q=socratic"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hub_cat["skills"][0]["slug"], "socratic-tutor");
+
+    let hub_det: Value = client
+        .get(format!(
+            "http://{server}/api/skills/hub/detail?slug=socratic-tutor"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        hub_det["content"]
+            .as_str()
+            .unwrap()
+            .contains("Socratic Tutor")
+    );
+
+    let sk_inst: Value = client
+        .post(format!("http://{server}/api/skills/install"))
+        .json(&json!({ "ref": "eduhub:socratic-tutor" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sk_inst["verdict"]["status"], "clean");
+
+    let sk_read: Value = client
+        .get(format!("http://{server}/api/skills/socratic-tutor"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sk_read["name"], "socratic-tutor");
+
+    // 3. Space MCP: catalog, stdio security rejection, catalog install, OAuth authorize & callback
+    let mcp_cat: Value = client
+        .get(format!("http://{server}/api/space/mcp/catalog"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(mcp_cat["total"].as_u64().unwrap() >= 3);
+
+    let stdio_reject = client
+        .put(format!("http://{server}/api/space/mcp/servers/bad-stdio"))
+        .json(&json!({ "config": { "transport": "stdio", "command": "sh" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stdio_reject.status(), StatusCode::BAD_REQUEST);
+
+    let mcp_inst: Value = client
+        .post(format!(
+            "http://{server}/api/space/mcp/catalog/notion-remote/install"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(mcp_inst["servers"].get("notion-remote").is_some());
+
+    let auth_start: Value = client
+        .post(format!(
+            "http://{server}/api/space/mcp/servers/notion-remote/authorize"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let oauth_state = auth_start["state"].as_str().unwrap().to_string();
+
+    let cb = client
+        .get(format!(
+            "http://{server}/api/space/mcp/oauth/callback?code=ok_code&state={oauth_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::OK);
+
+    let mcp_after: Value = client
+        .get(format!("http://{server}/api/space/mcp/servers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_after["oauth"]["notion-remote"]["authorized"], true);
+
+    let mcp_del = client
+        .delete(format!(
+            "http://{server}/api/space/mcp/servers/notion-remote"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_del.status(), StatusCode::OK);
+
+    // 4. Space CLI Apps: catalog, install, toggle enabled, uninstall
+    let cli_cat: Value = client
+        .get(format!("http://{server}/api/space/cli-apps/catalog"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cli_cat["total"].as_u64().unwrap() >= 3);
+
+    let cli_inst: Value = client
+        .post(format!(
+            "http://{server}/api/space/cli-apps/catalog/typst/install"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cli_inst["apps"][0]["id"], "typst");
+    assert_eq!(cli_inst["apps"][0]["enabled"], true);
+
+    let cli_off: Value = client
+        .put(format!(
+            "http://{server}/api/space/cli-apps/apps/typst/enabled"
+        ))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cli_off["apps"][0]["enabled"], false);
+
+    let cli_del: Value = client
+        .delete(format!("http://{server}/api/space/cli-apps/apps/typst"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cli_del["apps"].as_array().unwrap().is_empty());
 }

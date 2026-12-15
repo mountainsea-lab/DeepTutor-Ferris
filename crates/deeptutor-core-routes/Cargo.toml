@@ -15,6 +15,7 @@ deeptutor-fetch = { path = "../deeptutor-fetch" }
 deeptutor-media = { path = "../deeptutor-media" }
 deeptutor-partners = { path = "../deeptutor-partners" }
 deeptutor-rag = { path = "../deeptutor-rag" }
+deeptutor-runtime = { path = "../deeptutor-runtime" }
 deeptutor-store = { path = "../deeptutor-store" }
 deeptutor-subagent = { path = "../deeptutor-subagent" }
 futures-util = "0.3"
@@ -28,6 +29,7 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 sysinfo = "0.33"
 tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+tokio-util = "0.7"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 

@@ -6,18 +6,18 @@ Pure-Rust backend and native CLI implementation of DeepTutor, compatible with th
 
 - **Zero Python Backend Required**: `deeptutor-server` automatically runs in standalone Rust mode when no Python source tree is present (`DEEPTUTOR_STANDALONE_RUST=1` by default).
 - **13-Crate Modular Workspace**:
-  - `app/` (`deeptutor-server`): **412 native HTTP routes + 3 native WebSockets (`WS /ws`, `WS /ws/questions/judge`, `WS /ws/books`)**, CORS parity, and native WAF/CIDR/rate-limit `security_guard`.
+  - `app/` (`deeptutor-server`): **543 native HTTP routes + 4 native WebSockets (`WS /ws`, `WS /ws/questions/judge`, `WS /ws/books`, `WS /ws/knowledge-bases/{kb_name}/progress`)**, CORS parity, and native WAF/CIDR/rate-limit `security_guard`.
   - `crates/deeptutor-config/`: Runtime home (`DEEPTUTOR_HOME`), atomic settings (`data/user/settings/*.json`), and all **25 vendored module manifests** compiled into the binary.
   - `crates/deeptutor-auth/`: HS256 JWT, bcrypt, first-admin bootstrap, cookie & Bearer extractors.
   - `crates/deeptutor-store/`: SQLite WAL session/turn/event & Question Notebook store, PocketBase client, and pure-Rust RESP2 Redis coordinator.
-  - `crates/deeptutor-rag/`: Hybrid BM25+vector RRF (`M-01`), semantic/fixed CJK-safe chunking (`chunk.rs`), dual-mode LightRAG (`M-02`), hierarchical PageIndex (`M-04`), and dual-mode Reranker.
+  - `crates/deeptutor-rag/`: Hybrid BM25+vector RRF (`M-01`), semantic/fixed CJK-safe chunking (`chunk.rs`), `petgraph` `KnowledgeGraph` (`graph.rs`), zero-API-key 3-way BM25+TF-IDF+Graph `hybrid_search` (`retrieval.rs`), dual-mode LightRAG (`M-02`), hierarchical PageIndex (`M-04`), and dual-mode Reranker.
   - `crates/deeptutor-docs/`: Native PDF (`M-05`), Office/EPUB + Markdown-to-DOCX (`M-06`), MarginNote 4 SQLite & `.marginpkg` (`M-08`), plus dual-mode GraphRAG (`M-03`) & Docling/MinerU parser (`M-07`).
   - `crates/deeptutor-partners/`: All 16 IM channel schemas (`M-09` domestic IM, `M-10` Matrix v3, `M-11` international/community IM) + YAML Partner/Soul store.
   - `crates/deeptutor-media/`: Microsoft Edge Read-Aloud WSS TTS & YouTube transcript fetcher (`M-12`).
   - `crates/deeptutor-fetch/`: Keyless DuckDuckGo HTML search & SSRF-hardened HTML-to-Markdown fetcher (`M-13`).
   - `crates/deeptutor-subagent/`: 12-backend CLI detector, VT100 terminal scrubber, and streaming-JSON runner (`M-14`).
   - `crates/deeptutor-runtime/`: Multi-provider SSE (OpenAI / Anthropic / Gemini), 12 native tools, and **9 native capabilities** (`chat`, `ask_questions`, `deep_solve`, `deep_question`, `deep_research`, `visualize`, `mastery_path`, `audio_overview`, `immersive_reading`).
-  - `crates/deeptutor-core-routes/`: Complete native HTTP handler suite (Workbench, Dashboard, Task Board, Calendar + RFC 5545 ICS, Files/Library/Creations, Users/Multi-User, KB, Notebooks, Question Notebook + SM-2 Practice, Memory v3, Co-Writer, Mastery Path full CRUD/Strategies/Board, Immersive Reading 56 routes + Extensions, Book Studio 41 HTTP + WS, Partners, Subagents, MarginNote 4, Settings + Live Probes).
+  - `crates/deeptutor-core-routes/`: Complete native HTTP handler suite (Workbench + Plugins Lifecycle & Pages + Skills Hub, Space MCP, Space CLI Apps, Dashboard, Task Board, Calendar + RFC 5545 ICS, Files/Library/Creations, Users/Multi-User, KB 84 routes + `petgraph` Graph & 3-Way Hybrid Search, Notebooks, Question Notebook + SM-2 Practice, Memory v3 Consolidator & Snapshots, Co-Writer AI/Suggestions/Backlinks/Review/Threads, Mastery Path full CRUD/Strategies/Board, Immersive Reading 56 routes + Extensions, Book Studio 41 HTTP + WS, Partners, Subagents, MarginNote 4, Settings + Live Probes).
   - `crates/deeptutor-cli/`: Native `deeptutor` CLI.
 
 ## Quick Start

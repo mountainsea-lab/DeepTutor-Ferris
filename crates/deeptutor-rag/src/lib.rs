@@ -11,10 +11,12 @@
 
 pub mod chunk;
 pub mod embedder;
+pub mod graph;
 pub mod index;
 pub mod lightrag;
 pub mod pageindex;
 pub mod rerank;
+pub mod retrieval;
 
 use thiserror::Error;
 

@@ -124,8 +124,7 @@ use deeptutor_core_routes::workbench_routes::{
     UpdatePersonaPayload, UpdateSkillPayload, create_persona_handler, delete_persona_handler,
     get_persona_handler, list_builtin_tools_handler, list_personas_handler,
     list_registered_capabilities_handler, mcp_delete_server_handler, mcp_get_settings_handler,
-    mcp_put_settings_handler, mcp_upsert_server_handler, plugins_catalog_handler,
-    plugins_extensions_handler, plugins_state_handler, skills_create_handler,
+    mcp_put_settings_handler, mcp_upsert_server_handler, skills_create_handler,
     skills_create_tag_handler, skills_delete_handler, skills_delete_tag_handler,
     skills_get_handler, skills_list_handler, skills_list_tags_handler, skills_rename_tag_handler,
     skills_update_handler, update_persona_handler,
@@ -481,6 +480,7 @@ pub fn active_native_routes() -> Vec<&'static str> {
     routes.extend(crate::phase5a_routes::active_routes());
     routes.extend(crate::phase5b_routes::active_routes());
     routes.extend(crate::phase5c_routes::active_routes());
+    routes.extend(crate::phase5d_routes::active_routes());
     routes
 }
 
@@ -1761,7 +1761,10 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/knowledge-bases/{kb_name}/files/{*filename}",
-            delete(route_kb_delete_file).fallback(proxy_unported_method),
+            get(crate::phase5d_routes::route_kb_download_file)
+                .post(crate::phase5d_routes::route_kb_files_post_dispatch)
+                .delete(route_kb_delete_file)
+                .fallback(proxy_unported_method),
         )
         .route(
             "/api/knowledge-bases/{kb_name}/folders",
@@ -2096,6 +2099,7 @@ pub fn router() -> Router<AppState> {
         .merge(crate::phase5a_routes::router())
         .merge(crate::phase5b_routes::router())
         .merge(crate::phase5c_routes::router())
+        .merge(crate::phase5d_routes::router())
 }
 
 // ── Phase 2.3 Native /api/memory handlers ───────────────────────────
@@ -4164,7 +4168,10 @@ async fn route_plugins_catalog(State(state): State<AppState>, req: Request) -> R
     if let Err(rej) = state.core.auth.authenticate_headers(req.headers()) {
         return rej.into_response();
     }
-    plugins_catalog_handler().await
+    deeptutor_core_routes::plugins_space_routes::plugins_catalog_v2_handler(
+        state.core.paths.clone(),
+    )
+    .await
 }
 
 async fn route_plugins_state(State(state): State<AppState>, req: Request) -> Response {
@@ -4174,7 +4181,8 @@ async fn route_plugins_state(State(state): State<AppState>, req: Request) -> Res
     if let Err(rej) = state.core.auth.authenticate_headers(req.headers()) {
         return rej.into_response();
     }
-    plugins_state_handler().await
+    deeptutor_core_routes::plugins_space_routes::plugins_state_v2_handler(state.core.paths.clone())
+        .await
 }
 
 async fn route_plugins_extensions(State(state): State<AppState>, req: Request) -> Response {
@@ -4184,7 +4192,10 @@ async fn route_plugins_extensions(State(state): State<AppState>, req: Request) -
     if let Err(rej) = state.core.auth.authenticate_headers(req.headers()) {
         return rej.into_response();
     }
-    plugins_extensions_handler().await
+    deeptutor_core_routes::plugins_space_routes::plugins_extensions_v2_handler(
+        state.core.paths.clone(),
+    )
+    .await
 }
 
 async fn route_personas_list(State(state): State<AppState>, req: Request) -> Response {

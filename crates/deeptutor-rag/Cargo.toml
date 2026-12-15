@@ -8,6 +8,8 @@ description = "Native Rust M-01 Hybrid RAG engine: persistent SQLite BM25 + dens
 [dependencies]
 deeptutor-config = { path = "../deeptutor-config" }
 deeptutor-docs = { path = "../deeptutor-docs" }
+petgraph = "0.7"
+regex = "1"
 reqwest = { version = "0.12.4", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
