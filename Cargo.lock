@@ -661,9 +661,11 @@ name = "deeptutor-core-routes"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bcrypt",
  "deeptutor-auth",
  "deeptutor-config",
  "deeptutor-docs",
+ "deeptutor-fetch",
  "deeptutor-partners",
  "deeptutor-rag",
  "deeptutor-store",
@@ -675,6 +677,8 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "serde_yaml",
+ "sha2",
  "sysinfo",
  "tempfile",
  "tokio",

@@ -532,10 +532,31 @@ async fn exposes_front_door_status_and_dual_mode_boundaries() {
         .await
         .unwrap();
     assert_eq!(status["service"], "deeptutor-server");
-    assert_eq!(status["phase"], "phase-4b-standalone-repo-ready");
+    assert_eq!(status["phase"], "phase-5a-foundation-files-users-probes");
     assert_eq!(status["mode"], "external_upstream");
     assert_eq!(status["permanent_boundaries"], 4);
     assert_eq!(status["replaceable_modules"], 15);
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "GET /files/library")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/settings/fetch-models")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "GET /api/multi-user/users")
+    );
     assert!(
         status["native_routes"]
             .as_array()
@@ -5047,4 +5068,855 @@ async fn handles_phase4a_standalone_dashboard_task_board_calendar_ics_and_worksp
     assert_eq!(ws_reg["workspaces"][0]["workspace_id"], "");
     assert_eq!(ws_reg["workspaces"][0]["display_name"], "General");
     assert_eq!(ws_reg["workspaces"][0]["status"], "ready");
+}
+
+#[tokio::test]
+async fn handles_phase5a_standalone_outputs_attachments_file_library_creations_and_ws_files() {
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home_and_package_root(dir.path(), dir.path());
+
+    // Seed output artifact (incl. video_lesson HTML for CSP check), chat attachment, and a creation draft
+    let out_file = paths
+        .user_root()
+        .join("outputs")
+        .join("video_lesson")
+        .join("demo.html");
+    fs::create_dir_all(out_file.parent().unwrap()).unwrap();
+    fs::write(&out_file, "<html><body>Lesson</body></html>").unwrap();
+
+    let att_file = paths
+        .user_root()
+        .join("attachments")
+        .join("s1")
+        .join("a1")
+        .join("notes.txt");
+    fs::create_dir_all(att_file.parent().unwrap()).unwrap();
+    fs::write(&att_file, "Attachment text payload").unwrap();
+
+    let draft_file = paths
+        .runtime_state_dir_for_user("local-admin", true)
+        .join("creations")
+        .join("draft_1.json");
+    fs::create_dir_all(draft_file.parent().unwrap()).unwrap();
+    fs::write(
+        &draft_file,
+        json!({
+            "id": "draft_1",
+            "kind": "persona",
+            "session_id": "s1",
+            "name": "calculus-coach",
+            "description": "Step by step calculus helper",
+            "content": "Guide derivations clearly.",
+            "status": "pending"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let app = build_app_with_paths(Original::standalone_rust(), paths);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Outputs delivery with video_lesson CSP sandbox + traversal rejection
+    let out_resp = client
+        .get(format!(
+            "http://{server}/files/outputs/video_lesson/demo.html"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out_resp.status(), StatusCode::OK);
+    assert_eq!(
+        out_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
+        "sandbox allow-scripts allow-popups"
+    );
+    assert!(out_resp.text().await.unwrap().contains("Lesson"));
+
+    let trav = client
+        .get(format!(
+            "http://{server}/files/outputs/..%2Fsettings/system.json"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), StatusCode::NOT_FOUND);
+
+    // 2. Chat attachments delivery
+    let att_resp = client
+        .get(format!("http://{server}/files/attachments/s1/a1/notes.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(att_resp.status(), StatusCode::OK);
+    assert!(
+        att_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("inline")
+    );
+    assert_eq!(att_resp.text().await.unwrap(), "Attachment text payload");
+
+    // 3. Persistent File Library upload + SHA-256 deduplication + search + download + delete + restore
+    let form1 = reqwest::multipart::Form::new()
+        .text("filename", "calculus_notes.md")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"# Integration by Parts".to_vec())
+                .file_name("calculus_notes.md"),
+        );
+    let lib1: Value = client
+        .post(format!("http://{server}/files/library/"))
+        .multipart(form1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fid = lib1["id"].as_str().unwrap().to_string();
+
+    // Duplicate bytes upload returns identical id (SHA-256 dedup!)
+    let form2 = reqwest::multipart::Form::new()
+        .text("filename", "duplicate_copy.md")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"# Integration by Parts".to_vec())
+                .file_name("duplicate_copy.md"),
+        );
+    let lib2: Value = client
+        .post(format!("http://{server}/files/library/"))
+        .multipart(form2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lib2["id"], fid);
+
+    let search: Value = client
+        .get(format!("http://{server}/files/library/search?q=CALCULUS"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search.as_array().unwrap().len(), 1);
+
+    let dl = client
+        .get(format!("http://{server}/files/library/{fid}/download"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.text().await.unwrap(), "# Integration by Parts");
+
+    let del_lib: Value = client
+        .delete(format!("http://{server}/files/library/{fid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_lib["deleted"], true);
+
+    let restore_lib: Value = client
+        .post(format!("http://{server}/files/library/{fid}/restore"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restore_lib["restored"], true);
+
+    // 4. Creations draft read + approve publishes real persona
+    let dr: Value = client
+        .get(format!("http://{server}/api/creations/drafts/draft_1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dr["approval"], "create");
+
+    let appr: Value = client
+        .post(format!(
+            "http://{server}/api/creations/drafts/draft_1/approve"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(appr["saved_name"], "calculus-coach");
+    assert_eq!(appr["href"], "/personas");
+
+    let persona_check: Value = client
+        .get(format!("http://{server}/api/personas/calculus-coach"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(persona_check["name"], "calculus-coach");
+
+    // 5. Admin Workspace File Manager (grant enforcement -> create folder -> upload -> preview -> rename -> delete -> trash -> restore)
+    let no_grant = client
+        .post(format!(
+            "http://{server}/api/settings/workspace/files/folders"
+        ))
+        .json(&json!({ "path": "study" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_grant.status(), StatusCode::FORBIDDEN);
+
+    let grant_ok: Value = client
+        .post(format!(
+            "http://{server}/api/settings/workspace/files/grant"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(grant_ok["granted"], true);
+
+    let mk = client
+        .post(format!(
+            "http://{server}/api/settings/workspace/files/folders"
+        ))
+        .json(&json!({ "path": "study" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mk.status(), StatusCode::OK);
+
+    let up_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"Hello Workspace".to_vec()).file_name("hello.txt"),
+    );
+    let up = client
+        .post(format!(
+            "http://{server}/api/settings/workspace/files/upload?path=study&overwrite=false"
+        ))
+        .multipart(up_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::OK);
+
+    let prev: Value = client
+        .get(format!(
+            "http://{server}/api/settings/workspace/files/preview?path=study/hello.txt"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prev["content"], "Hello Workspace");
+
+    let ren = client
+        .patch(format!(
+            "http://{server}/api/settings/workspace/files/rename"
+        ))
+        .json(&json!({ "path": "study/hello.txt", "new_name": "renamed.txt" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ren.status(), StatusCode::OK);
+
+    let trashed: Value = client
+        .delete(format!("http://{server}/api/settings/workspace/files"))
+        .json(&json!({ "path": "study/renamed.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let batch = trashed["trashed"]["batch"].as_str().unwrap().to_string();
+    let slot = trashed["trashed"]["slot"].as_str().unwrap().to_string();
+
+    let trash_list: Value = client
+        .get(format!(
+            "http://{server}/api/settings/workspace/files/trash"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash_list["items"].as_array().unwrap().len(), 1);
+
+    let rest = client
+        .post(format!(
+            "http://{server}/api/settings/workspace/files/restore"
+        ))
+        .json(&json!({ "batch": batch, "slot": slot, "destination": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn handles_phase5a_standalone_workspace_crud_capabilities_yaml_and_live_model_probes() {
+    // Spawn a lightweight mock OpenAI provider for live test-provider / fetch-models / test-llm / test-embeddings
+    let mock_provider = Router::new()
+        .route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth != "Bearer sk-real-probe-key" {
+                    return (StatusCode::UNAUTHORIZED, "bad key").into_response();
+                }
+                Json(json!({
+                    "data": [
+                        { "id": "gpt-4o-mini" },
+                        { "id": "text-embedding-3-small" }
+                    ]
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "OK" } }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(|| async {
+                Json(json!({
+                    "data": [
+                        { "index": 0, "embedding": [0.1, 0.2] },
+                        { "index": 1, "embedding": [0.3, 0.4] }
+                    ]
+                }))
+            }),
+        );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_provider).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home_and_package_root(dir.path(), dir.path());
+    fs::create_dir_all(paths.settings_dir()).unwrap();
+    fs::write(
+        paths.settings_dir().join("model_catalog.json"),
+        json!({
+            "connections": [{
+                "id": "conn_mock",
+                "binding": "openai",
+                "base_url": format!("http://{mock_addr}/v1"),
+                "api_key": "sk-real-probe-key"
+            }],
+            "services": {
+                "llm": {
+                    "active_profile_id": "p_llm",
+                    "profiles": [{
+                        "id": "p_llm",
+                        "name": "Mock LLM",
+                        "connection_id": "conn_mock",
+                        "binding": "openai",
+                        "base_url": format!("http://{mock_addr}/v1"),
+                        "api_key": "sk-real-probe-key",
+                        "models": [{ "id": "m1", "model": "gpt-4o-mini" }]
+                    }]
+                },
+                "embedding": {
+                    "active_profile_id": "p_emb",
+                    "profiles": [{
+                        "id": "p_emb",
+                        "binding": "openai",
+                        "base_url": format!("http://{mock_addr}/v1"),
+                        "api_key": "sk-real-probe-key",
+                        "models": [{ "id": "e1", "model": "text-embedding-3-small" }]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let app = build_app_with_paths(Original::standalone_rust(), paths);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Workspace settings + create/patch registration + resource-usage
+    let ws_cur: Value = client
+        .get(format!("http://{server}/api/settings/workspace"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_cur["is_default"], true);
+
+    let ws_new: Value = client
+        .post(format!(
+            "http://{server}/api/settings/workspace/registrations"
+        ))
+        .json(&json!({
+            "name": "Physics Lab",
+            "instructions": "Use SI units.",
+            "resources": { "skills": ["proof-checker"], "mcp": null, "knowledge_bases": null }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws_new["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ws_patch: Value = client
+        .patch(format!(
+            "http://{server}/api/settings/workspace/registrations/{ws_id}"
+        ))
+        .json(&json!({ "name": "Quantum Lab", "archived": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_patch["workspace"]["display_name"], "Quantum Lab");
+
+    let usage: Value = client
+        .get(format!(
+            "http://{server}/api/settings/workspace/resource-usage?kind=skills&resource_id=proof-checker"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usage["workspaces"][0]["workspace_id"], ws_id);
+
+    // 2. Agent Config & Capabilities YAML settings roundtrip
+    let agents: Value = client
+        .get(format!("http://{server}/api/agent-config/agents"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agents["solve"]["color"], "blue");
+
+    let cap_put: Value = client
+        .put(format!("http://{server}/api/capabilities/settings"))
+        .json(&json!({ "solve": { "temperature": 0.15, "max_rounds": 18 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cap_put["solve"]["temperature"], 0.15);
+    assert_eq!(cap_put["solve"]["max_rounds"], 18);
+
+    // 3. System Status, Update & Live LLM/Embedding Probes
+    let sys_st: Value = client
+        .get(format!("http://{server}/api/system/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sys_st["backend"]["status"], "online");
+    assert_eq!(sys_st["llm"]["status"], "configured");
+    assert_eq!(sys_st["llm"]["model"], "gpt-4o-mini");
+
+    let test_llm: Value = client
+        .post(format!("http://{server}/api/system/test/llm"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_llm["success"], true);
+
+    let test_emb: Value = client
+        .post(format!("http://{server}/api/system/test/embeddings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_emb["success"], true);
+
+    // 4. Settings test-provider & fetch-models with `***` masked secret restoration!
+    let probe: Value = client
+        .post(format!("http://{server}/api/settings/test-provider"))
+        .json(&json!({
+            "service": "llm",
+            "binding": "openai",
+            "connection_id": "conn_mock",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "***"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe["success"], true);
+
+    let fetched: Value = client
+        .post(format!("http://{server}/api/settings/fetch-models"))
+        .json(&json!({
+            "service": "llm",
+            "binding": "openai",
+            "profile_id": "p_llm",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "***"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["models"].as_array().unwrap().len(), 2);
+
+    // 5. Readiness, LLM options, chat starters, page customization, tour complete & usage
+    let ready: Value = client
+        .get(format!("http://{server}/api/settings/readiness"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready["ready"], true);
+
+    let starters: Value = client
+        .put(format!("http://{server}/api/settings/chat-starters"))
+        .json(&json!({ "starters": ["Explain Stokes' theorem"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(starters["starters"][0], "Explain Stokes' theorem");
+
+    let tour: Value = client
+        .post(format!("http://{server}/api/settings/tour/complete"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tour["completed"], true);
+
+    let usage_st: Value = client
+        .get(format!("http://{server}/api/settings/usage"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(usage_st["total_sessions"].is_number());
+}
+
+#[tokio::test]
+async fn handles_phase5a_standalone_auth_profile_avatar_users_and_multi_user_grants_guardians() {
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home_and_package_root(dir.path(), dir.path());
+    fs::create_dir_all(paths.settings_dir()).unwrap();
+    fs::write(
+        paths.settings_dir().join("auth.json"),
+        json!({ "enabled": true, "allow_registration": true }).to_string(),
+    )
+    .unwrap();
+
+    let app = build_app_with_paths(Original::standalone_rust(), paths);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Bootstrap first admin via /api/auth/register, then login for JWT cookie
+    let reg = client
+        .post(format!("http://{server}/api/auth/register"))
+        .json(&json!({ "username": "alice_admin", "password": "StrongPassword!1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    let login = client
+        .post(format!("http://{server}/api/auth/login"))
+        .json(&json!({ "username": "alice_admin", "password": "StrongPassword!1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let set_cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let admin_token = set_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("dt_token=")
+        .unwrap()
+        .to_string();
+
+    // 2. Profile GET + PNG Avatar upload/GET/DELETE + password change
+    let prof: Value = client
+        .get(format!("http://{server}/api/auth/profile"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prof["username"], "alice_admin");
+    let admin_uid = prof["id"].as_str().unwrap().to_string();
+
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    let av_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(png_bytes.clone()).file_name("avatar.png"),
+    );
+    let av_up: Value = client
+        .put(format!("http://{server}/api/auth/profile/avatar"))
+        .bearer_auth(&admin_token)
+        .multipart(av_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(av_up["avatar"], "img:1");
+
+    let av_get = client
+        .get(format!("http://{server}/api/auth/avatar/{admin_uid}"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(av_get.status(), StatusCode::OK);
+    assert_eq!(
+        av_get.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(av_get.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+
+    let pw_chg = client
+        .put(format!("http://{server}/api/auth/profile/password"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "current_password": "StrongPassword!1",
+            "new_password": "StrongPassword!2"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pw_chg.status(), StatusCode::OK);
+
+    // 3. Admin creates 2 ordinary users (guardian + learner), tests role change, self-delete guard & grants/guardians
+    let u_bob = client
+        .post(format!("http://{server}/api/auth/users"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "username": "bob_parent", "password": "pw1234", "role": "user", "preset": "standard" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(u_bob.status(), StatusCode::CREATED);
+    let bob_id = u_bob.json::<Value>().await.unwrap()["user_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let u_kid = client
+        .post(format!("http://{server}/api/auth/users"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "username": "kid_learner", "password": "pw1234", "role": "student", "preset": "learner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(u_kid.status(), StatusCode::CREATED);
+    let kid_id = u_kid.json::<Value>().await.unwrap()["user_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Admin cannot delete themselves (400)
+    let self_del = client
+        .delete(format!("http://{server}/api/auth/users/alice_admin"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_del.status(), StatusCode::BAD_REQUEST);
+
+    // Learner profile set & get by admin
+    let lp_put: Value = client
+        .put(format!(
+            "http://{server}/api/auth/users/kid_learner/learner-profile"
+        ))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "grade": "Grade 10", "goals": ["AP Calculus"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lp_put["learner_profile"]["grade"], "Grade 10");
+
+    // Multi-user grants & guardianships
+    let grant_put: Value = client
+        .put(format!(
+            "http://{server}/api/multi-user/users/{kid_id}/grants"
+        ))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "grant": {
+                "knowledge_bases": ["math-101"],
+                "learning_policy": { "surfaces": ["chat"] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(grant_put["grant"]["knowledge_bases"][0], "math-101");
+
+    let g_create = client
+        .post(format!("http://{server}/api/multi-user/guardians"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "guardian_user_id": bob_id,
+            "learner_user_id": kid_id,
+            "permissions": ["view_report"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_create.status(), StatusCode::CREATED);
+    let rel_id = g_create.json::<Value>().await.unwrap()["relationship"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let g_list: Value = client
+        .get(format!("http://{server}/api/multi-user/guardians"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g_list["relationships"].as_array().unwrap().len(), 1);
+
+    let g_del = client
+        .delete(format!("http://{server}/api/multi-user/guardians/{rel_id}"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_del.status(), StatusCode::OK);
+
+    // Role change + admin batch delete
+    let role_put: Value = client
+        .put(format!("http://{server}/api/auth/users/bob_parent/role"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "role": "teacher" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(role_put["role"], "teacher");
+
+    let batch_del: Value = client
+        .post(format!("http://{server}/api/auth/users/batch-delete"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "usernames": ["bob_parent", "kid_learner"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch_del["deleted_count"], 2);
 }

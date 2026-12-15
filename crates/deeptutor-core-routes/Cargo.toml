@@ -7,9 +7,11 @@ description = "Phase 1 native Rust route handlers for DeepTutor (health, modules
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
+bcrypt = "0.17"
 deeptutor-auth = { path = "../deeptutor-auth" }
 deeptutor-config = { path = "../deeptutor-config" }
 deeptutor-docs = { path = "../deeptutor-docs" }
+deeptutor-fetch = { path = "../deeptutor-fetch" }
 deeptutor-partners = { path = "../deeptutor-partners" }
 deeptutor-rag = { path = "../deeptutor-rag" }
 deeptutor-store = { path = "../deeptutor-store" }
@@ -21,6 +23,8 @@ reqwest = { version = "0.12.4", default-features = false, features = ["json", "r
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
 sysinfo = "0.33"
 tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 tracing = "0.1"

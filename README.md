@@ -6,7 +6,7 @@ Pure-Rust backend and native CLI implementation of DeepTutor, compatible with th
 
 - **Zero Python Backend Required**: `deeptutor-server` automatically runs in standalone Rust mode when no Python source tree is present (`DEEPTUTOR_STANDALONE_RUST=1` by default).
 - **13-Crate Modular Workspace**:
-  - `app/` (`deeptutor-server`): **206 native HTTP routes + Protocol v2.0 `WS /ws`**, CORS parity, and native WAF/CIDR/rate-limit `security_guard`.
+  - `app/` (`deeptutor-server`): **286 native HTTP routes + Protocol v2.0 `WS /ws`**, CORS parity, and native WAF/CIDR/rate-limit `security_guard`.
   - `crates/deeptutor-config/`: Runtime home (`DEEPTUTOR_HOME`), atomic settings (`data/user/settings/*.json`), and all **25 vendored module manifests** compiled into the binary.
   - `crates/deeptutor-auth/`: HS256 JWT, bcrypt, first-admin bootstrap, cookie & Bearer extractors.
   - `crates/deeptutor-store/`: SQLite WAL session/turn/event & Question Notebook store, PocketBase client, and pure-Rust RESP2 Redis coordinator.

@@ -478,12 +478,13 @@ pub fn active_native_routes() -> Vec<&'static str> {
     if !unit_killed_to_original("UNIFIED_WS") {
         routes.push("WS /ws");
     }
+    routes.extend(crate::phase5a_routes::active_routes());
     routes
 }
 
 /// Forwards unmatched HTTP methods on partially-migrated paths (e.g. `DELETE /api/sessions/{id}`)
 /// straight to the Python upstream instead of returning `405 Method Not Allowed`.
-async fn proxy_unported_method(State(state): State<AppState>, req: Request) -> Response {
+pub(crate) async fn proxy_unported_method(State(state): State<AppState>, req: Request) -> Response {
     original::proxy(State(state.original), req).await
 }
 
@@ -969,7 +970,9 @@ async fn route_get_import_chat_history(State(state): State<AppState>, req: Reque
 
 // ── Phase 1.3b Native /api/settings handlers ────────────────────────
 
-async fn parse_json_body<T: serde::de::DeserializeOwned>(req: Request) -> Result<T, Response> {
+pub(crate) async fn parse_json_body<T: serde::de::DeserializeOwned>(
+    req: Request,
+) -> Result<T, Response> {
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024).await else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -2074,11 +2077,14 @@ pub fn router() -> Router<AppState> {
             "/api/calendar/task-blocks",
             get(route_calendar_task_blocks).fallback(proxy_unported_method),
         )
-        // Phase 4A Native Workspace Registrations (1 route)
+        // Phase 4A/5A Native Workspace Registrations (GET + POST)
         .route(
             "/api/settings/workspace/registrations",
-            get(route_workspace_registrations).fallback(proxy_unported_method),
+            get(route_workspace_registrations)
+                .post(crate::phase5a_routes::route_workspace_create_registration)
+                .fallback(proxy_unported_method),
         )
+        .merge(crate::phase5a_routes::router())
 }
 
 // ── Phase 2.3 Native /api/memory handlers ───────────────────────────

@@ -9,6 +9,7 @@
 pub mod auth_routes;
 pub mod co_writer_routes;
 pub mod dashboard_calendar_routes;
+pub mod files_routes;
 pub mod imports;
 pub mod kb_routes;
 pub mod learning_journal_routes;
@@ -22,7 +23,9 @@ pub mod question_notebook_routes;
 pub mod sessions;
 pub mod settings_routes;
 pub mod subagent_routes;
+pub mod users_routes;
 pub mod workbench_routes;
+pub mod workspace_system_routes;
 
 use std::fs;
 use std::sync::Arc;

@@ -1,5 +1,6 @@
 pub mod native_routes;
 pub mod original;
+pub mod phase5a_routes;
 pub mod ports;
 pub mod security_guard;
 pub mod units;
@@ -57,7 +58,7 @@ async fn front_door_status(State(state): State<AppState>) -> Json<FrontDoorStatu
 
     Json(FrontDoorStatus {
         service: "deeptutor-server",
-        phase: "phase-4b-standalone-repo-ready",
+        phase: "phase-5a-foundation-files-users-probes",
         mode: state.original.mode_label(),
         upstream_base: state.original.upstream_base().to_string(),
         runtime_home: state.core.paths.home.display().to_string(),
