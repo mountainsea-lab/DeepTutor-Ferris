@@ -1,0 +1,26 @@
+[package]
+name = "deeptutor-docs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native Rust document extraction (M-05 PDF, M-06 Office/EPUB + DOCX export), MarginNote 4 bridge & archive store (M-08), and dual-mode M-03/M-07 BM25+Graph/External-HTTP engines"
+
+[dependencies]
+base64 = "0.22"
+calamine = "0.40"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+lopdf = "0.35"
+quick-xml = "0.37"
+reqwest = { version = "0.12.4", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

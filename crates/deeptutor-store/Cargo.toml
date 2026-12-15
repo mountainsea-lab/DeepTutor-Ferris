@@ -1,0 +1,22 @@
+[package]
+name = "deeptutor-store"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "SQLite shared session, message tree, turn, and event store compatible with DeepTutor Python SQLiteSessionStore"
+
+[dependencies]
+deeptutor-config = { path = "../deeptutor-config" }
+reqwest = { version = "0.12.4", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

@@ -1,0 +1,25 @@
+[package]
+name = "deeptutor-partners"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native Rust M-11 International & Community IM channels (Telegram, Discord, Slack, Zulip, Mattermost, Webhook) and Partner YAML config/soul store for DeepTutor"
+
+[dependencies]
+base64 = "0.22"
+deeptutor-config = { path = "../deeptutor-config" }
+hmac = "0.12"
+reqwest = { version = "0.12.4", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

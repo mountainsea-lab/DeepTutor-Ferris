@@ -1,0 +1,28 @@
+[package]
+name = "deeptutor-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Core turn protocol v2.0, StreamBus, InlineThinkFilter, OpenAI-compatible SSE client, and native chat executor for DeepTutor"
+
+[dependencies]
+base64 = "0.22"
+deeptutor-config = { path = "../deeptutor-config" }
+deeptutor-docs = { path = "../deeptutor-docs" }
+deeptutor-fetch = { path = "../deeptutor-fetch" }
+deeptutor-rag = { path = "../deeptutor-rag" }
+deeptutor-store = { path = "../deeptutor-store" }
+futures-util = "0.3"
+regex = "1"
+reqwest = { version = "0.12.4", default-features = false, features = ["json", "stream", "http2", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"

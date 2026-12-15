@@ -1,0 +1,11 @@
+{
+  "schema": "rust-anything/front-door@1",
+  "name": "deeptutor-server",
+  "commands": [],
+  "units": [],
+  "kind": "http",
+  "routes": [
+    "GET /health/live",
+    "GET /"
+  ]
+}

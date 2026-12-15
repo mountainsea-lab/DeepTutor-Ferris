@@ -1,0 +1,40 @@
+# Standalone pure-Rust DeepTutor stack (zero Python backend required).
+# Copy to `docker-compose.yml` in the extracted standalone repository.
+
+services:
+  deeptutor-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${PORT:-8001}:8001"
+    environment:
+      DEEPTUTOR_STANDALONE_RUST: "1"
+      DEEPTUTOR_HOME: "/var/lib/deeptutor"
+      PORT: "8001"
+      # Optional dual-mode external HTTP sidecars (built-in Rust engines run by default):
+      # DEEPTUTOR_LIGHTRAG_URL: "http://lightrag:9621"
+      # DEEPTUTOR_GRAPHRAG_URL: "http://graphrag:8080"
+      # DEEPTUTOR_DOC_PARSER_URL: "http://docling:5001"
+      # Optional permanent external runtimes:
+      # DEEPTUTOR_MANIM_PYTHON: "/opt/manim/bin/python"
+    volumes:
+      - deeptutor_data:/var/lib/deeptutor
+    restart: unless-stopped
+
+  # Optional untouched Next.js frontend (`web/`):
+  # web:
+  #   image: node:22-bookworm-slim
+  #   working_dir: /web
+  #   volumes:
+  #     - ./web:/web
+  #   command: sh -c "npm ci --legacy-peer-deps && npm run build && npm run start -- -p 3782"
+  #   environment:
+  #     NEXT_PUBLIC_API_BASE: "http://localhost:8001"
+  #   ports:
+  #     - "3782:3782"
+  #   depends_on:
+  #     - deeptutor-server
+
+volumes:
+  deeptutor_data:

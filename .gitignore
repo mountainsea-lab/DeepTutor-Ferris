@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime data & local secrets
+/data/
+.env
+.env.*
+
+# Next.js frontend artifacts (untouched web/)
+/web/node_modules/
+/web/.next/
+/web/out/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp

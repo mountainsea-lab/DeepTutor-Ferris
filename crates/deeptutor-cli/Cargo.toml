@@ -1,0 +1,28 @@
+[package]
+name = "deeptutor-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native Rust CLI for DeepTutor (status, module list, memory, sessions, native turn execution, M-12 Edge TTS & YouTube transcript)"
+
+[[bin]]
+name = "deeptutor"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+deeptutor-auth = { path = "../deeptutor-auth" }
+deeptutor-config = { path = "../deeptutor-config" }
+deeptutor-docs = { path = "../deeptutor-docs" }
+deeptutor-fetch = { path = "../deeptutor-fetch" }
+deeptutor-media = { path = "../deeptutor-media" }
+deeptutor-partners = { path = "../deeptutor-partners" }
+deeptutor-rag = { path = "../deeptutor-rag" }
+deeptutor-runtime = { path = "../deeptutor-runtime" }
+deeptutor-store = { path = "../deeptutor-store" }
+reqwest = { version = "0.12.4", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3"

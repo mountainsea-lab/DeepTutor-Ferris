@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [
+    "app",
+    "crates/deeptutor-config",
+    "crates/deeptutor-auth",
+    "crates/deeptutor-store",
+    "crates/deeptutor-runtime",
+    "crates/deeptutor-core-routes",
+    "crates/deeptutor-docs",
+    "crates/deeptutor-fetch",
+    "crates/deeptutor-media",
+    "crates/deeptutor-rag",
+    "crates/deeptutor-subagent",
+    "crates/deeptutor-partners",
+    "crates/deeptutor-cli",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

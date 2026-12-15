@@ -1,0 +1,315 @@
+/**
+ * Edit-branching tree helpers.
+ *
+ * The server stores all messages as a flat list per session, with
+ * ``parent_message_id`` pointers — siblings share the same parent and
+ * represent alternative continuations created by editing a user message.
+ *
+ * The UI shows a single linear path at a time. ``buildVisiblePath`` picks
+ * that path from the flat list: starting at the root (parent = null), at
+ * every branch point it follows ``selectedBranches[parent_id]`` if set,
+ * otherwise it falls back to the child with the longest continuation. That
+ * keeps an accidental short branch at an old node from hiding the rest of a
+ * long conversation while still treating equally deep siblings as it did
+ * before: the latest-created child wins, including an in-flight optimistic
+ * message.
+ */
+
+import { isPersistedMessageId } from './optimistic-id'
+
+/** SQLite rowid, optimistic client id, or opaque PocketBase record id. */
+export type MessageId = number | string
+export type BranchSelections = Record<string, MessageId>
+
+export interface BranchMessage {
+  id?: MessageId
+  parentMessageId?: MessageId | null
+}
+
+const ROOT_KEY = 'null'
+
+function parentKey(id: MessageId | null | undefined): string {
+  return id == null ? ROOT_KEY : String(id)
+}
+
+// Large offset that pushes every optimistic (negative-id) sibling above
+// every persisted (positive-id) sibling without overflowing safe-integer
+// arithmetic. ``Date.now()`` lives around 1.7e12 today, so 1e15 leaves
+// ample headroom and stays well under ``Number.MAX_SAFE_INTEGER``.
+const OPTIMISTIC_RANK_OFFSET = 1e15
+
+function siblingRank(message: BranchMessage): number {
+  // PocketBase ids are opaque strings. The server already returns messages in
+  // creation order, so a stable sort (all ranks equal) preserves it. Numeric
+  // ids keep their natural order, and optimistic negative ids rank newest.
+  const id = message.id
+  if (typeof id === "string") return 0
+  const numeric = id ?? 0
+  return numeric < 0 ? OPTIMISTIC_RANK_OFFSET - numeric : numeric
+}
+
+/** Parent key the visible-path walk should start from.
+ *
+ *  Normally that is the session root. A session can also arrive with no root
+ *  message at all — legacy rows whose parent was deleted before turn deletion
+ *  re-parented descendants, or local state in the instant after DELETE_TURN.
+ *  Those rows are still real history, so the walk starts from the dangling
+ *  parent of the oldest orphan rather than rendering a blank page (#912).
+ */
+function walkStartKey<T extends BranchMessage>(
+  allMessages: T[],
+  childrenByParent: Map<string, T[]>
+): string {
+  if ((childrenByParent.get(ROOT_KEY)?.length ?? 0) > 0) return ROOT_KEY
+
+  const known = new Set<MessageId>()
+  for (const msg of allMessages) {
+    if (msg.id !== undefined) known.add(msg.id)
+  }
+  const orphans = allMessages.filter(
+    m => m.id !== undefined && m.parentMessageId != null && !known.has(m.parentMessageId)
+  )
+  // A pure cycle has no orphan entry point; fall back to the oldest message.
+  const seeds = orphans.length > 0 ? orphans : allMessages.filter(m => m.id !== undefined)
+  if (seeds.length === 0) return ROOT_KEY
+
+  const oldest = seeds.reduce((a, b) => (siblingRank(b) < siblingRank(a) ? b : a))
+  return parentKey(oldest.parentMessageId)
+}
+
+export interface SiblingInfo {
+  /** Number of alternative branches at this point, including this one. */
+  total: number
+  /** 1-based index of the current branch in chronological order. */
+  index: number
+  /** All sibling message ids in chronological (creation) order. */
+  siblingIds: MessageId[]
+  /** Parent message id (``null`` if at the session root). */
+  parentId: MessageId | null
+}
+
+export interface VisiblePathResult<T extends BranchMessage> {
+  /** The flat message list to render, in chronological order. */
+  messages: T[]
+  /** Sibling info keyed by message id. Only present for messages whose
+   *  parent has more than one child (i.e. branching points). */
+  siblingsByMessageId: Map<MessageId, SiblingInfo>
+}
+
+function downstreamDepth<T extends BranchMessage>(
+  parentKey: string,
+  childrenByParent: Map<string, T[]>,
+  depthByParent: Map<string, number>,
+  activeParents: Set<string>
+): number {
+  const cached = depthByParent.get(parentKey)
+  if (cached !== undefined) return cached
+  if (activeParents.has(parentKey)) return 0
+
+  // A long transcript must not consume the JavaScript call stack. Compute
+  // depths in postorder while retaining the same cycle guard and memoization.
+  const frame = (key: string) => ({ key, children: childrenByParent.get(key) ?? [], index: 0, depth: 0 })
+  const stack = [frame(parentKey)]
+  activeParents.add(parentKey)
+  while (stack.length) {
+    const current = stack[stack.length - 1]
+    const child = current.children[current.index++]
+    if (!child) {
+      stack.pop()
+      activeParents.delete(current.key)
+      depthByParent.set(current.key, current.depth)
+      if (!stack.length) return current.depth
+      const parent = stack[stack.length - 1]
+      parent.depth = Math.max(parent.depth, 1 + current.depth)
+      continue
+    }
+    if (child.id === undefined) {
+      current.depth = Math.max(current.depth, 1)
+      continue
+    }
+    const key = String(child.id)
+    const depth = depthByParent.get(key)
+    if (depth !== undefined || activeParents.has(key)) {
+      current.depth = Math.max(current.depth, 1 + (depth ?? 0))
+    } else {
+      activeParents.add(key)
+      stack.push(frame(key))
+    }
+  }
+  return 0
+}
+
+export function buildVisiblePath<T extends BranchMessage>(
+  allMessages: T[],
+  selectedBranches: BranchSelections | undefined
+): VisiblePathResult<T> {
+  // Group by parent.
+  const childrenByParent = new Map<string, T[]>()
+  for (const msg of allMessages) {
+    if (msg.id === undefined) continue
+    const key = parentKey(msg.parentMessageId)
+    const arr = childrenByParent.get(key)
+    if (arr) arr.push(msg)
+    else childrenByParent.set(key, [msg])
+  }
+  for (const arr of childrenByParent.values()) {
+    arr.sort((a, b) => siblingRank(a) - siblingRank(b))
+  }
+
+  const selection = selectedBranches ?? {}
+  const visible: T[] = []
+  const siblingsByMessageId = new Map<MessageId, SiblingInfo>()
+  const depthByParent = new Map<string, number>()
+  const guard = new Set<string>()
+  let currentParent = walkStartKey(allMessages, childrenByParent)
+  // Bound the walk defensively against pathological data (loops).
+  let safety = 10_000
+  while (safety > 0) {
+    safety -= 1
+    if (guard.has(currentParent)) break
+    guard.add(currentParent)
+    const children = childrenByParent.get(currentParent)
+    if (!children || children.length === 0) break
+
+    let chosen: T
+    if (children.length === 1) {
+      chosen = children[0]
+    } else {
+      const selectedId = selection[currentParent]
+      // String comparison keeps SQLite numeric ids and PocketBase string ids
+      // addressing the same child.
+      const selected = selectedId !== undefined
+        ? children.find(c => c.id !== undefined && String(c.id) === String(selectedId))
+        : undefined
+      if (selected) {
+        chosen = selected
+      } else {
+        chosen = children[0]
+        let chosenDepth = -1
+        for (const child of children) {
+          const depth =
+            child.id === undefined
+              ? 1
+              : 1 + downstreamDepth(String(child.id), childrenByParent, depthByParent, new Set())
+          if (depth >= chosenDepth) {
+            chosen = child
+            chosenDepth = depth
+          }
+        }
+      }
+    }
+    visible.push(chosen)
+
+    if (children.length > 1 && chosen.id !== undefined) {
+      const idx = children.findIndex(c => c.id === chosen.id)
+      siblingsByMessageId.set(chosen.id, {
+        total: children.length,
+        index: idx + 1,
+        siblingIds: children.map(c => c.id!).filter(id => id !== undefined),
+        parentId: chosen.parentMessageId ?? null,
+      })
+    }
+
+    if (chosen.id === undefined) break
+    currentParent = String(chosen.id)
+  }
+
+  return { messages: visible, siblingsByMessageId }
+}
+
+/** Match the server's deletion receipt. Parent links, not ID order or row
+ *  adjacency, identify the nearest surviving ancestor of a removed turn. */
+export function spliceRemovedRows<
+  T extends BranchMessage
+>(messages: T[], removedIds: Iterable<MessageId>): T[] {
+  const removed = new Set(removedIds)
+  if (!removed.size) return messages
+
+  const parents = new Map<MessageId, MessageId | null>()
+  for (const msg of messages) {
+    if (msg.id != null && removed.has(msg.id)) {
+      parents.set(msg.id, msg.parentMessageId ?? null)
+    }
+  }
+  if (!parents.size) return messages
+
+  return messages
+    .filter(msg => msg.id == null || !removed.has(msg.id))
+    .map(msg => {
+      let parent = msg.parentMessageId
+      if (parent == null || !parents.has(parent)) return msg
+      // A malformed cycle among deleted rows must not block rendering.
+      for (let hops = 0; parent != null && parents.has(parent); hops++) {
+        parent = hops >= parents.size ? null : parents.get(parent) ?? null
+      }
+      return { ...msg, parentMessageId: parent }
+    })
+}
+
+/** Normalize untrusted branch maps using the same checks as outgoing writes. */
+export function normalizeBranchSelections(value: unknown): BranchSelections {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const result: BranchSelections = {}
+  for (const [key, id] of Object.entries(value)) {
+    if (isPersistedMessageId(id)) result[key] = id
+  }
+  return result
+}
+
+/** Only persist real server ids. Optimistic ids are local to this tab. */
+export function persistedBranchSelections(selections: BranchSelections): BranchSelections {
+  return normalizeBranchSelections(selections)
+}
+
+/** Select a freshly-created child at a branch point.
+ *
+ * Sending a message can create a sibling even when the parent previously had
+ * only one visible child (notably message edits). Persisting that choice with
+ * the optimistic id also lets reconcileTurnIds remap it to the server id.
+ */
+export function selectChildBranch(
+  selectedBranches: BranchSelections,
+  parentId: MessageId | null,
+  childId: MessageId
+): BranchSelections {
+  return {
+    ...selectedBranches,
+    [parentKey(parentId)]: childId,
+  }
+}
+
+/**
+ * Find the most recent child id under ``parentId`` from a flat message
+ * list. Used after an edit to auto-select the freshly persisted sibling.
+ * Persisted rows only — optimistic in-flight rows aren't
+ * useful as a persisted selection target.
+ */
+export function latestChildId(
+  allMessages: BranchMessage[],
+  parentId: MessageId | null
+): MessageId | null {
+  const key = parentKey(parentId)
+  let best: MessageId | null = null
+  for (const m of allMessages) {
+    if (parentKey(m.parentMessageId) !== key || !isPersistedMessageId(m.id)) continue
+    // Opaque records arrive in creation order. Only SQLite ids are sortable.
+    if (typeof m.id === 'string' || typeof best !== 'number' || m.id > best) best = m.id
+  }
+  return best
+}
+
+/**
+ * Compute the parent id of the next message a user would send right now
+ * given the currently-visible path. Returns the last visible message's
+ * id (incl. optimistic in-flight rows whose ``id`` is a negative client
+ * sentinel) so a follow-up message chains under the active branch even
+ * when no server reload has reconciled real ids yet. ``null`` for an
+ * empty session.
+ */
+export function tipMessageId<Id extends MessageId>(visible: { id?: Id }[]): Id | null {
+  for (let i = visible.length - 1; i >= 0; i -= 1) {
+    const id = visible[i].id
+    if (id !== undefined) return id
+  }
+  return null
+}

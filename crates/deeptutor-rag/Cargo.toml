@@ -1,0 +1,22 @@
+[package]
+name = "deeptutor-rag"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native Rust M-01 Hybrid RAG engine: persistent SQLite BM25 + dense vector RRF index and OpenAI-compatible HTTP embedding client"
+
+[dependencies]
+deeptutor-config = { path = "../deeptutor-config" }
+deeptutor-docs = { path = "../deeptutor-docs" }
+reqwest = { version = "0.12.4", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
