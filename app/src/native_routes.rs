@@ -503,10 +503,12 @@ fn should_fallback_sessions(state: &AppState, req: &Request) -> bool {
         .get("x-deeptutor-workspace")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.trim().is_empty());
-    let has_ws_query = req
-        .uri()
-        .query()
-        .is_some_and(|q| q.split('&').any(|pair| pair.starts_with("dt_workspace=")));
+    let has_ws_query = req.uri().query().is_some_and(|q| {
+        q.split('&').any(|pair| {
+            pair.strip_prefix("dt_workspace=")
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+    });
     has_ws_header || has_ws_query
 }
 
@@ -587,7 +589,7 @@ async fn route_list_sessions(State(state): State<AppState>, req: Request) -> Res
     let Ok(Query(query)) = Query::<ListSessionsQuery>::try_from_uri(req.uri()) else {
         return original::proxy(State(state.original), req).await;
     };
-    if query.all_workspaces {
+    if query.all_workspaces && state.original.mode_label() != "standalone_rust" {
         // Cross-workspace account archive index still resides in Python workspace navigation.
         return original::proxy(State(state.original), req).await;
     }
@@ -919,10 +921,12 @@ fn should_fallback_imports(state: &AppState, req: &Request) -> bool {
         .get("x-deeptutor-workspace")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.trim().is_empty());
-    let has_ws_query = req
-        .uri()
-        .query()
-        .is_some_and(|q| q.split('&').any(|pair| pair.starts_with("dt_workspace=")));
+    let has_ws_query = req.uri().query().is_some_and(|q| {
+        q.split('&').any(|pair| {
+            pair.strip_prefix("dt_workspace=")
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+    });
     has_ws_header || has_ws_query
 }
 
@@ -2114,10 +2118,12 @@ fn has_custom_workspace(req: &Request) -> bool {
         .get("x-deeptutor-workspace")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.trim().is_empty());
-    let has_ws_query = req
-        .uri()
-        .query()
-        .is_some_and(|q| q.split('&').any(|pair| pair.starts_with("dt_workspace=")));
+    let has_ws_query = req.uri().query().is_some_and(|q| {
+        q.split('&').any(|pair| {
+            pair.strip_prefix("dt_workspace=")
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+    });
     has_ws_header || has_ws_query
 }
 
@@ -2804,6 +2810,12 @@ async fn route_get_settings_catalog(State(state): State<AppState>, req: Request)
     };
     match get_catalog_handler(state.core.paths.clone(), user).await {
         Some(resp) => resp,
+        None if state.original.mode_label() == "standalone_rust" => {
+            let catalog = deeptutor_core_routes::settings_advanced_routes::normalize_model_catalog(
+                serde_json::json!({}),
+            );
+            axum::Json(serde_json::json!({ "catalog": catalog })).into_response()
+        }
         // Catalog file does not exist yet: let Python bootstrap defaults/legacy migration.
         None => original::proxy(State(state.original), req).await,
     }

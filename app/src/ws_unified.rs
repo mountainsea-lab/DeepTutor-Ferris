@@ -57,9 +57,12 @@ fn has_workspace_scope(headers: &HeaderMap, uri: &Uri) -> bool {
         .get("x-deeptutor-workspace")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.trim().is_empty());
-    let has_ws_query = uri
-        .query()
-        .is_some_and(|q| q.split('&').any(|pair| pair.starts_with("dt_workspace=")));
+    let has_ws_query = uri.query().is_some_and(|q| {
+        q.split('&').any(|pair| {
+            pair.strip_prefix("dt_workspace=")
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+    });
     has_ws_header || has_ws_query
 }
 

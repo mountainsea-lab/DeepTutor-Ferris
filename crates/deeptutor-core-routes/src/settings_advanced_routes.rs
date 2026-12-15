@@ -78,25 +78,89 @@ fn model_catalog_path(paths: &RuntimePaths) -> PathBuf {
     paths.settings_dir().join("model_catalog.json")
 }
 
+pub fn normalize_model_catalog(mut catalog: Value) -> Value {
+    if !catalog.is_object() {
+        catalog = json!({});
+    }
+    let obj = catalog.as_object_mut().expect("object");
+    obj.entry("version").or_insert_with(|| json!(2));
+    if !obj.get("connections").is_some_and(Value::is_array) {
+        obj.insert("connections".to_string(), json!([]));
+    }
+    if !obj.get("services").is_some_and(Value::is_object) {
+        obj.insert("services".to_string(), json!({}));
+    }
+    let services = obj
+        .get_mut("services")
+        .and_then(Value::as_object_mut)
+        .expect("services object");
+
+    let defaults: &[(&str, Value)] = &[
+        (
+            "llm",
+            json!({ "active_profile_id": "", "active_model_id": "", "profiles": [], "fallbacks": [] }),
+        ),
+        (
+            "task",
+            json!({ "mode": "inherit", "selection": null, "active_profile_id": "", "active_model_id": "", "overrides": {}, "profiles": [] }),
+        ),
+        (
+            "embedding",
+            json!({ "active_profile_id": "", "active_model_id": "", "profiles": [] }),
+        ),
+        ("search", json!({ "active_profile_id": "", "profiles": [] })),
+        (
+            "tts",
+            json!({ "active_profile_id": "", "active_model_id": "", "profiles": [] }),
+        ),
+        (
+            "stt",
+            json!({ "active_profile_id": "", "active_model_id": "", "profiles": [] }),
+        ),
+        (
+            "imagegen",
+            json!({ "active_profile_id": "", "active_model_id": "", "profiles": [] }),
+        ),
+        (
+            "videogen",
+            json!({ "active_profile_id": "", "active_model_id": "", "profiles": [] }),
+        ),
+    ];
+
+    for (svc_name, default_val) in defaults {
+        let entry = services
+            .entry((*svc_name).to_string())
+            .or_insert_with(|| default_val.clone());
+        if !entry.is_object() {
+            *entry = default_val.clone();
+            continue;
+        }
+        let svc_obj = entry.as_object_mut().expect("svc object");
+        if !svc_obj.get("profiles").is_some_and(Value::is_array) {
+            svc_obj.insert("profiles".to_string(), json!([]));
+        }
+        if !svc_obj.contains_key("active_profile_id") {
+            svc_obj.insert("active_profile_id".to_string(), json!(""));
+        }
+        if *svc_name == "llm" && !svc_obj.get("fallbacks").is_some_and(Value::is_array) {
+            svc_obj.insert("fallbacks".to_string(), json!([]));
+        }
+        if *svc_name == "task" {
+            svc_obj.entry("mode").or_insert_with(|| json!("inherit"));
+            svc_obj.entry("selection").or_insert(Value::Null);
+            if !svc_obj.get("overrides").is_some_and(Value::is_object) {
+                svc_obj.insert("overrides".to_string(), json!({}));
+            }
+        }
+    }
+    catalog
+}
+
 fn load_model_catalog(paths: &RuntimePaths) -> Value {
-    read_json_file(&model_catalog_path(paths))
+    let raw = read_json_file(&model_catalog_path(paths))
         .filter(Value::is_object)
-        .unwrap_or_else(|| {
-            json!({
-                "version": 2,
-                "connections": [],
-                "services": {
-                    "llm": { "active_profile_id": "", "active_model_id": "", "profiles": [], "fallbacks": [] },
-                    "embedding": { "active_profile_id": "", "active_model_id": "", "profiles": [] },
-                    "search": { "active_profile_id": "", "profiles": [] },
-                    "tts": { "active_profile_id": "", "active_model_id": "", "profiles": [] },
-                    "stt": { "active_profile_id": "", "active_model_id": "", "profiles": [] },
-                    "imagegen": { "active_profile_id": "", "active_model_id": "", "profiles": [] },
-                    "videogen": { "active_profile_id": "", "active_model_id": "", "profiles": [] },
-                    "task": { "mode": "inherit", "selection": null }
-                }
-            })
-        })
+        .unwrap_or_else(|| json!({}));
+    normalize_model_catalog(raw)
 }
 
 fn save_model_catalog(paths: &RuntimePaths, catalog: &Value) -> Result<(), String> {
@@ -170,18 +234,77 @@ fn provider_choices() -> Value {
             { "value": "bocha", "label": "Bocha", "base_url": "", "requires_api_key": true, "requires_base_url": false, "soft_fallback": false, "status": "supported" }
         ],
         "tts": [
-            { "value": "edge", "label": "Edge TTS (Free)", "base_url": "", "default_model": "edge-tts", "default_voice": EDGE_DEFAULT_VOICE, "voice_options": [
-                { "value": "zh-CN-XiaoxiaoNeural", "label": "Xiaoxiao (zh-CN)" },
-                { "value": "zh-CN-YunxiNeural", "label": "Yunxi (zh-CN)" },
-                { "value": "en-US-AriaNeural", "label": "Aria (en-US)" },
-                { "value": "en-US-GuyNeural", "label": "Guy (en-US)" }
-            ] },
-            { "value": "openai", "label": "OpenAI TTS", "base_url": "https://api.openai.com/v1", "default_model": "gpt-4o-mini-tts", "default_voice": "alloy", "voice_options": [
-                { "value": "alloy", "label": "Alloy" },
-                { "value": "echo", "label": "Echo" },
-                { "value": "nova", "label": "Nova" },
-                { "value": "shimmer", "label": "Shimmer" }
-            ] }
+            {
+                "value": "edge",
+                "label": "Edge TTS (Free)",
+                "base_url": "",
+                "default_model": "edge-tts",
+                "default_voice": EDGE_DEFAULT_VOICE,
+                "voice_options": {
+                    "models": [
+                        {
+                            "id": "edge-tts",
+                            "label": "Edge Neural TTS",
+                            "voices": [
+                                { "id": "zh-CN-XiaoxiaoNeural", "label": "Xiaoxiao (zh-CN)", "languages": ["zh-CN"] },
+                                { "id": "zh-CN-YunxiNeural", "label": "Yunxi (zh-CN)", "languages": ["zh-CN"] },
+                                { "id": "en-US-AriaNeural", "label": "Aria (en-US)", "languages": ["en-US"] },
+                                { "id": "en-US-GuyNeural", "label": "Guy (en-US)", "languages": ["en-US"] }
+                            ],
+                            "languages": [
+                                { "id": "zh-CN", "label": "Chinese (Simplified)" },
+                                { "id": "en-US", "label": "English (US)" }
+                            ],
+                            "formats": ["mp3"]
+                        }
+                    ],
+                    "fallback": {
+                        "id": "edge-tts",
+                        "label": "Edge Neural TTS",
+                        "voices": [
+                            { "id": "zh-CN-XiaoxiaoNeural", "label": "Xiaoxiao (zh-CN)" },
+                            { "id": "en-US-AriaNeural", "label": "Aria (en-US)" }
+                        ],
+                        "languages": [],
+                        "formats": ["mp3"]
+                    },
+                    "docs_url": ""
+                }
+            },
+            {
+                "value": "openai",
+                "label": "OpenAI TTS",
+                "base_url": "https://api.openai.com/v1",
+                "default_model": "gpt-4o-mini-tts",
+                "default_voice": "alloy",
+                "voice_options": {
+                    "models": [
+                        {
+                            "id": "gpt-4o-mini-tts",
+                            "label": "GPT-4o mini TTS",
+                            "voices": [
+                                { "id": "alloy", "label": "Alloy" },
+                                { "id": "echo", "label": "Echo" },
+                                { "id": "nova", "label": "Nova" },
+                                { "id": "shimmer", "label": "Shimmer" }
+                            ],
+                            "languages": [],
+                            "formats": ["mp3", "wav", "opus"]
+                        }
+                    ],
+                    "fallback": {
+                        "id": "tts-1",
+                        "label": "OpenAI TTS",
+                        "voices": [
+                            { "id": "alloy", "label": "Alloy" },
+                            { "id": "nova", "label": "Nova" }
+                        ],
+                        "languages": [],
+                        "formats": ["mp3", "wav"]
+                    },
+                    "docs_url": "https://platform.openai.com/docs/guides/text-to-speech"
+                }
+            }
         ],
         "stt": [
             { "value": "openai", "label": "OpenAI Whisper", "base_url": "https://api.openai.com/v1", "default_model": "whisper-1" },
@@ -195,21 +318,104 @@ fn provider_choices() -> Value {
         "videogen": [
             { "value": "openai", "label": "OpenAI Video", "base_url": "https://api.openai.com/v1", "default_model": "sora-2" },
             { "value": "custom", "label": "Custom Video API", "base_url": "", "default_model": "default" }
+        ],
+        "task": [
+            { "value": "anthropic", "label": "Anthropic", "base_url": "https://api.anthropic.com", "auth_mode": "api_key", "supports_wire_api_selection": false, "api_formats": ["anthropic"], "default_api_format": "anthropic", "base_urls": { "anthropic": "https://api.anthropic.com" }, "status": "supported" },
+            { "value": "deepseek", "label": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "auth_mode": "api_key", "supports_wire_api_selection": false, "api_formats": ["openai"], "default_api_format": "openai", "base_urls": { "openai": "https://api.deepseek.com/v1" }, "status": "supported" },
+            { "value": "gemini", "label": "Google Gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "auth_mode": "api_key", "supports_wire_api_selection": false, "api_formats": ["openai"], "default_api_format": "openai", "base_urls": { "openai": "https://generativelanguage.googleapis.com/v1beta/openai" }, "status": "supported" },
+            { "value": "ollama", "label": "Ollama (Local)", "base_url": "http://localhost:11434/v1", "auth_mode": "none", "supports_wire_api_selection": false, "api_formats": ["openai"], "default_api_format": "openai", "base_urls": { "openai": "http://localhost:11434/v1" }, "status": "supported" },
+            { "value": "openai", "label": "OpenAI", "base_url": "https://api.openai.com/v1", "auth_mode": "api_key", "supports_wire_api_selection": true, "api_formats": ["openai", "openai_responses"], "default_api_format": "openai", "base_urls": { "openai": "https://api.openai.com/v1", "openai_responses": "https://api.openai.com/v1" }, "status": "supported" },
+            { "value": "openrouter", "label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "auth_mode": "api_key", "supports_wire_api_selection": false, "api_formats": ["openai"], "default_api_format": "openai", "base_urls": { "openai": "https://openrouter.ai/api/v1" }, "status": "supported" },
+            { "value": "qwen", "label": "Qwen (DashScope)", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "auth_mode": "api_key", "supports_wire_api_selection": false, "api_formats": ["openai"], "default_api_format": "openai", "base_urls": { "openai": "https://dashscope.aliyuncs.com/compatible-mode/v1" }, "status": "supported" },
+            { "value": "custom", "label": "Custom (OpenAI API)", "base_url": "", "auth_mode": "api_key", "supports_wire_api_selection": true, "api_formats": ["openai", "openai_responses"], "default_api_format": "openai", "base_urls": {}, "status": "supported" }
         ]
     })
 }
 
 fn connection_targets() -> Value {
-    json!(["llm", "embedding", "tts", "stt", "imagegen", "videogen"])
+    json!([
+        {
+            "provider": "openai",
+            "label": "OpenAI",
+            "default_base_url": "https://api.openai.com/v1",
+            "services": {
+                "llm": { "provider": "openai", "base_url": "https://api.openai.com/v1", "default_model": "gpt-4o" },
+                "embedding": { "provider": "openai", "base_url": "https://api.openai.com/v1", "default_model": "text-embedding-3-small", "default_dim": "1536" },
+                "tts": { "provider": "openai", "base_url": "https://api.openai.com/v1", "default_model": "gpt-4o-mini-tts", "default_voice": "alloy" },
+                "stt": { "provider": "openai", "base_url": "https://api.openai.com/v1", "default_model": "whisper-1" },
+                "imagegen": { "provider": "openai", "base_url": "https://api.openai.com/v1", "default_model": "gpt-image-1" },
+                "videogen": { "provider": "openai", "base_url": "https://api.openai.com/v1", "default_model": "sora-2" }
+            }
+        },
+        {
+            "provider": "anthropic",
+            "label": "Anthropic",
+            "default_base_url": "https://api.anthropic.com",
+            "services": {
+                "llm": { "provider": "anthropic", "base_url": "https://api.anthropic.com", "default_model": "claude-sonnet-4-20250514" }
+            }
+        },
+        {
+            "provider": "deepseek",
+            "label": "DeepSeek",
+            "default_base_url": "https://api.deepseek.com/v1",
+            "services": {
+                "llm": { "provider": "deepseek", "base_url": "https://api.deepseek.com/v1", "default_model": "deepseek-chat" }
+            }
+        },
+        {
+            "provider": "gemini",
+            "label": "Google Gemini",
+            "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "services": {
+                "llm": { "provider": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "default_model": "gemini-2.5-flash" }
+            }
+        },
+        {
+            "provider": "qwen",
+            "label": "Qwen (DashScope)",
+            "default_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "services": {
+                "llm": { "provider": "qwen", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "default_model": "qwen-plus" },
+                "embedding": { "provider": "qwen", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "default_model": "text-embedding-v3", "default_dim": "1024" }
+            }
+        },
+        {
+            "provider": "openrouter",
+            "label": "OpenRouter",
+            "default_base_url": "https://openrouter.ai/api/v1",
+            "services": {
+                "llm": { "provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "default_model": "openai/gpt-4o-mini" }
+            }
+        },
+        {
+            "provider": "ollama",
+            "label": "Ollama (Local)",
+            "default_base_url": "http://localhost:11434/v1",
+            "services": {
+                "llm": { "provider": "ollama", "base_url": "http://localhost:11434/v1", "default_model": "llama3.2" },
+                "embedding": { "provider": "ollama", "base_url": "http://localhost:11434/v1", "default_model": "nomic-embed-text", "default_dim": "768" }
+            }
+        },
+        {
+            "provider": "custom",
+            "label": "Custom (OpenAI API)",
+            "default_base_url": "",
+            "services": {
+                "llm": { "provider": "custom", "base_url": "", "default_model": "" },
+                "embedding": { "provider": "custom", "base_url": "", "default_model": "", "default_dim": "1536" }
+            }
+        }
+    ])
 }
 
 fn task_kinds_payload() -> Value {
     json!([
-        { "id": "session_title", "label": "Session Title Generation", "description": "Generates concise conversation titles." },
-        { "id": "notebook_summary", "label": "Notebook Summarization", "description": "Summarizes records added to notebooks." },
-        { "id": "memory_consolidate", "label": "Memory Consolidation", "description": "Curates and deduplicates persistent memory notes." },
-        { "id": "starter_suggestions", "label": "Starter Suggestions", "description": "Generates personalized learning starter prompts." },
-        { "id": "quiz_judge", "label": "Quiz Grading", "description": "Evaluates open-ended quiz answers." }
+        { "id": "session_title", "group": "chat", "label": "Session Title Generation", "description": "Generates concise conversation titles." },
+        { "id": "notebook_summary", "group": "notes", "label": "Notebook Summarization", "description": "Summarizes records added to notebooks." },
+        { "id": "memory_consolidate", "group": "memory", "label": "Memory Consolidation", "description": "Curates and deduplicates persistent memory notes." },
+        { "id": "starter_suggestions", "group": "chat", "label": "Starter Suggestions", "description": "Generates personalized learning starter prompts." },
+        { "id": "quiz_judge", "group": "learning", "label": "Quiz Grading", "description": "Evaluates open-ended quiz answers." }
     ])
 }
 

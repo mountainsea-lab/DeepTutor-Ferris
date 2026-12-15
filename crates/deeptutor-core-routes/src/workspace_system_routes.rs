@@ -1571,17 +1571,69 @@ pub async fn settings_readiness_handler(paths: RuntimePaths, user: CurrentUser) 
     }
 }
 
+fn normalize_page_customization(raw: Option<&Value>) -> Value {
+    let obj = raw.and_then(Value::as_object);
+    let chat_raw = obj.and_then(|o| o.get("chat")).and_then(Value::as_object);
+    let controls_raw = chat_raw
+        .and_then(|c| c.get("controls"))
+        .and_then(Value::as_object);
+    let learning_raw = obj
+        .and_then(|o| o.get("learning"))
+        .and_then(Value::as_object);
+    json!({
+        "chat": {
+            "hidden_modes": chat_raw
+                .and_then(|c| c.get("hidden_modes"))
+                .filter(|v| v.is_array())
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+            "controls": {
+                "skills": controls_raw.and_then(|c| c.get("skills")).and_then(Value::as_bool).unwrap_or(true),
+                "mcp": controls_raw.and_then(|c| c.get("mcp")).and_then(Value::as_bool).unwrap_or(true),
+                "partners": controls_raw.and_then(|c| c.get("partners")).and_then(Value::as_bool).unwrap_or(true),
+                "preferences": controls_raw.and_then(|c| c.get("preferences")).and_then(Value::as_bool).unwrap_or(true),
+                "voice": controls_raw.and_then(|c| c.get("voice")).and_then(Value::as_bool).unwrap_or(true),
+            },
+            "starters": chat_raw
+                .and_then(|c| c.get("starters"))
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        },
+        "learning": {
+            "hidden_features": learning_raw
+                .and_then(|l| l.get("hidden_features"))
+                .filter(|v| v.is_array())
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        }
+    })
+}
+
 pub async fn settings_get_chat_starters_handler(
     paths: RuntimePaths,
     user: CurrentUser,
 ) -> Response {
     let iface_path = interface_settings_path(&paths, &user.id, user.is_admin());
     let ui = load_ui_settings(&iface_path);
-    let starters = ui
-        .get("chat_starters")
+    let saved = ui.get("chat_starters");
+    let settings = match saved.and_then(Value::as_object) {
+        Some(obj) => json!({
+            "trace_count": obj.get("trace_count").and_then(Value::as_u64).unwrap_or(10),
+            "composer_prediction": obj.get("composer_prediction").and_then(Value::as_bool).unwrap_or(true),
+        }),
+        None => json!({ "trace_count": 10, "composer_prediction": true }),
+    };
+    let starters = saved
+        .filter(|v| v.is_array())
         .cloned()
         .unwrap_or_else(|| json!([]));
-    Json(json!({ "starters": starters })).into_response()
+    Json(json!({
+        "settings": settings,
+        "bounds": { "trace_count": [0, 30] },
+        "starters": starters,
+    }))
+    .into_response()
 }
 
 pub async fn settings_put_chat_starters_handler(
@@ -1589,17 +1641,26 @@ pub async fn settings_put_chat_starters_handler(
     user: CurrentUser,
     payload: Value,
 ) -> Response {
-    let starters = payload
-        .get("starters")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
     let iface_path = interface_settings_path(&paths, &user.id, user.is_admin());
     let mut patch = Map::new();
-    patch.insert("chat_starters".to_string(), starters.clone());
+    let stored = if let Some(arr) = payload.get("starters").filter(|v| v.is_array()) {
+        arr.clone()
+    } else {
+        json!({
+            "trace_count": payload.get("trace_count").and_then(Value::as_u64).unwrap_or(10),
+            "composer_prediction": payload.get("composer_prediction").and_then(Value::as_bool).unwrap_or(true),
+        })
+    };
+    patch.insert("chat_starters".to_string(), stored.clone());
     if let Err(e) = patch_ui_settings(&iface_path, &patch) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    Json(json!({ "starters": starters })).into_response()
+    Json(json!({
+        "settings": stored,
+        "bounds": { "trace_count": [0, 30] },
+        "starters": payload.get("starters").cloned().unwrap_or_else(|| json!([])),
+    }))
+    .into_response()
 }
 
 pub async fn settings_get_page_customization_handler(
@@ -1608,11 +1669,7 @@ pub async fn settings_get_page_customization_handler(
 ) -> Response {
     let iface_path = interface_settings_path(&paths, &user.id, user.is_admin());
     let ui = load_ui_settings(&iface_path);
-    let custom = ui
-        .get("page_customization")
-        .cloned()
-        .unwrap_or_else(|| json!({ "chat": {}, "learning": {} }));
-    Json(custom).into_response()
+    Json(normalize_page_customization(ui.get("page_customization"))).into_response()
 }
 
 pub async fn settings_put_page_customization_section_handler(
@@ -1623,21 +1680,18 @@ pub async fn settings_put_page_customization_section_handler(
 ) -> Response {
     let iface_path = interface_settings_path(&paths, &user.id, user.is_admin());
     let ui = load_ui_settings(&iface_path);
-    let mut custom = ui
-        .get("page_customization")
-        .and_then(Value::as_object)
+    let mut custom = normalize_page_customization(ui.get("page_customization"))
+        .as_object()
         .cloned()
         .unwrap_or_default();
-    custom.insert(section.to_string(), payload.clone());
+    custom.insert(section.to_string(), payload);
+    let normalized = normalize_page_customization(Some(&Value::Object(custom)));
     let mut patch = Map::new();
-    patch.insert(
-        "page_customization".to_string(),
-        Value::Object(custom.clone()),
-    );
+    patch.insert("page_customization".to_string(), normalized.clone());
     if let Err(e) = patch_ui_settings(&iface_path, &patch) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    Json(Value::Object(custom)).into_response()
+    Json(normalized).into_response()
 }
 
 pub async fn settings_tour_complete_handler(paths: RuntimePaths, user: CurrentUser) -> Response {

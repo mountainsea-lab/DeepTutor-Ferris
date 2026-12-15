@@ -461,23 +461,112 @@ pub async fn partner_soul_sources_handler(paths: RuntimePaths) -> Response {
 pub async fn partner_navigation_handler(paths: RuntimePaths, user: CurrentUser) -> Response {
     let store = PartnerStore::new(&paths);
     let mut partners = Vec::new();
+    let mut sessions = Vec::new();
     for pid in store.list_partner_ids() {
         if let Ok(Some(p)) = store.load_config(&pid)
             && (user.is_admin() || p.owner_id.is_empty() || p.owner_id == user.id)
         {
             let rt = load_partner_runtime_state(&paths, &pid);
+            let display_name = if p.name.is_empty() {
+                pid.clone()
+            } else {
+                p.name.clone()
+            };
             partners.push(json!({
+                "partner_id": pid,
                 "id": pid,
-                "name": p.name,
+                "name": display_name,
+                "description": p.description,
                 "emoji": p.emoji,
+                "color": p.color,
+                "avatar": p.avatar,
+                "can_manage": user.is_admin() || p.owner_id.is_empty() || p.owner_id == user.id,
                 "running": rt["running"].as_bool().unwrap_or(false),
             }));
+            if let Some(sess_arr) = read_json(&partner_dir(&paths, &pid).join("sessions.json"))
+                .and_then(|v| v.as_array().cloned())
+            {
+                for row in sess_arr {
+                    if row["archived"].as_bool().unwrap_or(false) {
+                        continue;
+                    }
+                    let sk = row["session_key"].as_str().unwrap_or("default").to_string();
+                    let title: String = row["title"]
+                        .as_str()
+                        .or_else(|| row["last_message"].as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(160)
+                        .collect();
+                    let updated_at = row["updated_at"]
+                        .as_f64()
+                        .or_else(|| row["created_at"].as_f64())
+                        .unwrap_or(0.0);
+                    sessions.push(json!({
+                        "kind": "partner",
+                        "owner_id": pid,
+                        "owner_name": display_name,
+                        "session_key": sk,
+                        "title": title,
+                        "updated_at": updated_at,
+                    }));
+                }
+            }
         }
     }
     let groups = list_groups_raw(&paths);
+    for grp in &groups {
+        let gid = grp["group_id"]
+            .as_str()
+            .or_else(|| grp["id"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let gname = grp["name"].as_str().unwrap_or(&gid).to_string();
+        if gid.is_empty() {
+            continue;
+        }
+        if let Some(sess_arr) = read_json(&group_dir(&paths, &gid).join("sessions.json"))
+            .and_then(|v| v.as_array().cloned())
+        {
+            for row in sess_arr {
+                if row["archived"].as_bool().unwrap_or(false) {
+                    continue;
+                }
+                let sk = row["session_key"].as_str().unwrap_or("default").to_string();
+                let title: String = row["title"]
+                    .as_str()
+                    .or_else(|| row["last_message"].as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect();
+                let updated_at = row["updated_at"]
+                    .as_f64()
+                    .or_else(|| row["created_at"].as_f64())
+                    .unwrap_or(0.0);
+                sessions.push(json!({
+                    "kind": "group",
+                    "owner_id": gid,
+                    "owner_name": gname,
+                    "session_key": sk,
+                    "title": title,
+                    "updated_at": updated_at,
+                }));
+            }
+        }
+    }
+    sessions.sort_by(|a, b| {
+        b["updated_at"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["updated_at"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     Json(json!({
         "partners": partners,
         "groups": groups,
+        "sessions": sessions,
+        "unavailable": [],
         "has_partners": !partners.is_empty(),
     }))
     .into_response()
@@ -1657,8 +1746,19 @@ fn list_groups_raw(paths: &RuntimePaths) -> Vec<Value> {
     let mut rows = Vec::new();
     for ent in rd.flatten() {
         if ent.path().is_dir()
-            && let Some(val) = read_json(&ent.path().join("group.json"))
+            && let Some(mut val) = read_json(&ent.path().join("group.json"))
         {
+            if let Some(obj) = val.as_object_mut() {
+                if !obj.contains_key("group_id")
+                    && let Some(id_val) = obj.get("id").cloned()
+                {
+                    obj.insert("group_id".to_string(), id_val);
+                }
+                obj.entry("owner_id")
+                    .or_insert_with(|| json!("local-admin"));
+                obj.entry("members").or_insert_with(|| json!([]));
+                obj.entry("version").or_insert_with(|| json!(1));
+            }
             rows.push(val);
         }
     }
