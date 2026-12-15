@@ -7,6 +7,7 @@
 //! - `GET /api/system/update/job`
 
 pub mod auth_routes;
+pub mod book_routes;
 pub mod co_writer_routes;
 pub mod dashboard_calendar_routes;
 pub mod files_routes;
@@ -22,6 +23,7 @@ pub mod notebook_routes;
 pub mod partner_routes;
 pub mod practice_routes;
 pub mod question_notebook_routes;
+pub mod reading_routes;
 pub mod sessions;
 pub mod settings_routes;
 pub mod subagent_routes;

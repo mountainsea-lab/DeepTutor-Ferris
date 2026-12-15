@@ -163,6 +163,14 @@ impl RuntimePaths {
             .join("reading")
     }
 
+    /// Per-user Book Studio directory (`<workspace_root>/user/workspace/book`).
+    pub fn book_dir_for_user(&self, user_id: &str, is_admin: bool) -> PathBuf {
+        self.user_workspace_root(user_id, is_admin)
+            .join("user")
+            .join("workspace")
+            .join("book")
+    }
+
     /// Per-user Mastery Path V2 SQLite directory (`<workspace_root>/user/workspace/learning/mastery`).
     pub fn mastery_dir_for_user(&self, user_id: &str, is_admin: bool) -> PathBuf {
         self.user_workspace_root(user_id, is_admin)

@@ -128,6 +128,7 @@ fn check_native_admission_inner(
             | "visualize"
             | "mastery_path"
             | "audio_overview"
+            | "immersive_reading"
     ) {
         return AdmissionDecision::FallbackPython("non_native_capability");
     }
@@ -185,9 +186,10 @@ fn check_native_admission_inner(
             return AdmissionDecision::FallbackPython("attachments_require_extractor");
         }
     }
+    let reading_allowed = cap == "immersive_reading";
     if !payload.notebook_references.is_empty()
-        || !payload.book_references.is_empty()
-        || !payload.reading_references.is_empty()
+        || (!payload.book_references.is_empty() && !reading_allowed)
+        || (!payload.reading_references.is_empty() && !reading_allowed)
         || !payload.history_references.is_empty()
         || !payload.partner_group_references.is_empty()
         || !payload.question_notebook_references.is_empty()
@@ -205,9 +207,9 @@ fn check_native_admission_inner(
     }
     let mastery_allowed = cap == "mastery_path";
     if (payload.mastery_path_id.is_some() && !mastery_allowed)
-        || payload.reading_material_id.is_some()
+        || (payload.reading_material_id.is_some() && !reading_allowed)
         || payload.note_document_id.is_some()
-        || payload.timed_media_id.is_some()
+        || (payload.timed_media_id.is_some() && !reading_allowed)
         || payload
             .create_target
             .as_deref()
@@ -217,11 +219,13 @@ fn check_native_admission_inner(
             !s.is_empty()
                 && s != "chat"
                 && !(mastery_allowed && (s == "mastery" || s == "mastery_path"))
+                && !(reading_allowed && (s == "reading" || s == "immersive_reading"))
         })
-        || payload
+        || (payload
             .workspace_id
             .as_deref()
             .is_some_and(|s| !s.is_empty())
+            && !reading_allowed)
     {
         return AdmissionDecision::FallbackPython("specialized_surface_context");
     }

@@ -64,6 +64,11 @@ const MASTERY_PATH_SYSTEM_PROMPT: &str = "You are DeepTutor in Guided Mastery Le
      explain concisely with clear intuition, check understanding with focused questions, adapt to their progress, \
      and summarize key takeaways in the user's language.";
 
+const IMMERSIVE_READING_SYSTEM_PROMPT: &str = "You are DeepTutor in Immersive Reading mode (`immersive_reading`). \
+     Ground your explanations strictly in the open reading material's units, outline, viewport, and annotations provided in `<reading_context>`. \
+     Cite specific locators (e.g. page/chapter/section/unit numbers) when quoting or explaining passages. \
+     If no material is open yet, tell the learner honestly instead of fabricating citations.";
+
 const TRUNCATED_TOOL_CALL_NOTICE: &str = "Model output was truncated. No tools in this batch were executed; retry with complete arguments.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +266,31 @@ impl TurnCoordinator {
         } else {
             String::new()
         };
+        let reading_material_id = payload
+            .reading_material_id
+            .as_deref()
+            .or_else(|| {
+                payload
+                    .config
+                    .get("reading_material_id")
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reading_snippet = if capability == "immersive_reading" || reading_material_id.is_some()
+        {
+            load_reading_context_snippet(
+                &paths,
+                &user_id,
+                is_admin,
+                reading_material_id.as_deref(),
+                payload.config.get("reading_viewport"),
+                &payload.content,
+            )
+        } else {
+            String::new()
+        };
         let knowledge_bases: Vec<String> = payload
             .knowledge_bases
             .iter()
@@ -308,6 +338,7 @@ impl TurnCoordinator {
         let cap_db = capability.clone();
         let tools_for_prefs = payload.tools.clone();
         let mastery_path_id_for_prefs = mastery_path_id.clone();
+        let reading_material_id_for_prefs = reading_material_id.clone();
 
         let (store, session_id, turn_id, assistant_parent_id, history) =
             tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -339,6 +370,9 @@ impl TurnCoordinator {
                 }
                 if let Some(ref mp_id) = mastery_path_id_for_prefs {
                     pref_updates.insert("mastery_path_id".to_string(), json!(mp_id));
+                }
+                if let Some(ref rm_id) = reading_material_id_for_prefs {
+                    pref_updates.insert("reading_material_id".to_string(), json!(rm_id));
                 }
                 let _ = store.update_session_preferences(&sid, &pref_updates, false);
 
@@ -383,12 +417,18 @@ impl TurnCoordinator {
                     "ask_questions" => ASK_QUESTIONS_SYSTEM_PROMPT,
                     "deep_solve" => DEEP_SOLVE_SYSTEM_PROMPT,
                     "mastery_path" => MASTERY_PATH_SYSTEM_PROMPT,
+                    "immersive_reading" => IMMERSIVE_READING_SYSTEM_PROMPT,
                     _ => DEFAULT_SYSTEM_PROMPT,
                 };
                 let mut full_sys = base_sys.to_string();
                 if !mastery_snippet.is_empty() {
                     full_sys.push_str(&format!(
                         "\n\n<mastery_context>\n{mastery_snippet}\n</mastery_context>"
+                    ));
+                }
+                if !reading_snippet.is_empty() {
+                    full_sys.push_str(&format!(
+                        "\n\n<reading_context>\n{reading_snippet}\n</reading_context>"
                     ));
                 }
                 if !memory_snippet.is_empty() {
@@ -707,6 +747,15 @@ impl TurnCoordinator {
                 .or_else(|| {
                     prefs
                         .and_then(|p| p.get("mastery_path_id"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_owned),
+            reading_material_id: overrides
+                .get("reading_material_id")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    prefs
+                        .and_then(|p| p.get("reading_material_id"))
                         .and_then(Value::as_str)
                 })
                 .map(str::to_owned),
@@ -1574,6 +1623,144 @@ fn load_mastery_context_snippet(
     }
 
     lines.join("\n").chars().take(1800).collect()
+}
+
+/// Load a grounded reading context snippet (manifest, outline, active viewport unit,
+/// deterministic locate pre-pass hits, and annotations) for `immersive_reading` turns.
+fn load_reading_context_snippet(
+    paths: &RuntimePaths,
+    user_id: &str,
+    is_admin: bool,
+    material_id: Option<&str>,
+    viewport: Option<&Value>,
+    user_query: &str,
+) -> String {
+    let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "No reading material is currently open in the reader.".to_string();
+    };
+    let reading_dir = paths.reading_dir_for_user(user_id, is_admin);
+    let catalog_db = reading_dir.join("_catalog.sqlite3");
+    let content_id: Option<String> = if catalog_db.is_file() {
+        Connection::open_with_flags(&catalog_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT content_id FROM reading_materials WHERE material_id = ?1",
+                    params![mid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+    } else {
+        None
+    }
+    .or_else(|| {
+        reading_dir
+            .join(mid)
+            .join("manifest.json")
+            .is_file()
+            .then(|| mid.to_string())
+    });
+
+    let Some(cid) = content_id else {
+        return format!("Reading material '{mid}' was not found on disk.");
+    };
+    let cdir = reading_dir.join(&cid);
+    let manifest: Value = std::fs::read_to_string(cdir.join("manifest.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let title = manifest["title"].as_str().unwrap_or(mid);
+    let unit_kind = manifest["unit"].as_str().unwrap_or("section");
+    let unit_count = manifest["unit_count"].as_u64().unwrap_or(1) as usize;
+
+    let saved_pos_loc = std::fs::read_to_string(cdir.join("positions").join(format!("{mid}.json")))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["locator"].as_u64())
+        .unwrap_or(1) as usize;
+    let active_loc = viewport
+        .and_then(|vp| vp.get("locator").and_then(Value::as_u64))
+        .map(|n| n as usize)
+        .unwrap_or(saved_pos_loc)
+        .clamp(1, unit_count.max(1));
+
+    let mut lines = vec![format!(
+        "Open Material: {title} (id={mid}, {unit_count} {unit_kind}s, active {unit_kind}={active_loc})"
+    )];
+
+    if let Some(sel) = viewport
+        .and_then(|vp| vp.get("selection").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clipped: String = sel.chars().take(1200).collect();
+        lines.push(format!("Selected passage:\n\"{clipped}\""));
+    }
+
+    if let Ok(raw_outline) = std::fs::read_to_string(cdir.join("outline.json"))
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw_outline)
+        && !items.is_empty()
+    {
+        let outline_str: Vec<String> = items
+            .iter()
+            .take(10)
+            .map(|it| {
+                format!(
+                    "- {unit_kind} {}: {}",
+                    it["locator"].as_u64().unwrap_or(1),
+                    it["title"].as_str().unwrap_or("Section")
+                )
+            })
+            .collect();
+        lines.push(format!("Outline:\n{}", outline_str.join("\n")));
+    }
+
+    if let Ok(active_text) =
+        std::fs::read_to_string(cdir.join("units").join(format!("{active_loc:04}.txt")))
+        && !active_text.trim().is_empty()
+    {
+        let clipped: String = active_text.trim().chars().take(1600).collect();
+        lines.push(format!("Active {unit_kind} {active_loc} text:\n{clipped}"));
+    }
+
+    // Deterministic locate pre-pass matching query tokens across other units
+    let query_terms: Vec<String> = user_query
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.chars().count() >= 3)
+        .take(6)
+        .collect();
+    if !query_terms.is_empty() && unit_count > 1 {
+        let mut hits = Vec::new();
+        for loc in 1..=unit_count.min(40) {
+            if loc == active_loc {
+                continue;
+            }
+            if let Ok(txt) =
+                std::fs::read_to_string(cdir.join("units").join(format!("{loc:04}.txt")))
+            {
+                let lower = txt.to_ascii_lowercase();
+                if query_terms.iter().any(|t| lower.contains(t)) {
+                    let snippet: String = txt.trim().chars().take(240).collect();
+                    hits.push(format!("- [{unit_kind} {loc}] {snippet}"));
+                    if hits.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !hits.is_empty() {
+            lines.push(format!(
+                "Matching passages in material:\n{}",
+                hits.join("\n")
+            ));
+        }
+    }
+
+    lines.join("\n\n").chars().take(4200).collect()
 }
 
 #[cfg(test)]

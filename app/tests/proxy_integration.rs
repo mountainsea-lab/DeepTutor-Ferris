@@ -532,10 +532,31 @@ async fn exposes_front_door_status_and_dual_mode_boundaries() {
         .await
         .unwrap();
     assert_eq!(status["service"], "deeptutor-server");
-    assert_eq!(status["phase"], "phase-5b-mastery-practice-quiz-audio");
+    assert_eq!(status["phase"], "phase-5c-reading-books-semantic-chunker");
     assert_eq!(status["mode"], "external_upstream");
     assert_eq!(status["permanent_boundaries"], 4);
     assert_eq!(status["replaceable_modules"], 15);
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/reading/materials")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "POST /api/books/confirm-spine")
+    );
+    assert!(
+        status["native_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "WS /ws/books")
+    );
     assert!(
         status["native_routes"]
             .as_array()
@@ -6826,4 +6847,972 @@ async fn handles_phase5b_standalone_quiz_judge_ws_mastery_turn_and_audio_overvie
     assert!(md_text.contains("Fourier Transform Overview"));
     assert!(md_text.contains("**Host:**"));
     assert!(md_text.contains("**Expert:**"));
+}
+
+#[tokio::test]
+async fn handles_phase5c_standalone_immersive_reading_upload_units_annotations_workspaces_and_extensions()
+ {
+    let dir = tempdir().unwrap();
+    let server = start_standalone_server(RuntimePaths::with_home(dir.path())).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Multipart upload a Markdown reading material (segmented via migrated SemanticChunker)
+    let doc_body = "# Attention Is All You Need\n\n\
+        Transformers replace recurrent layers with multi-head self-attention mechanisms.\n\n\
+        ## Positional Encoding\n\n\
+        Sinusoidal positional encodings inject sequence order information into token embeddings.\n";
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(doc_body.as_bytes().to_vec())
+            .file_name("attention_notes.md")
+            .mime_str("text/markdown")
+            .unwrap(),
+    );
+    let uploaded: Value = client
+        .post(format!("http://{server}/api/reading/materials?reuse=true"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mat_id = uploaded["material_id"].as_str().unwrap().to_string();
+    assert!(uploaded["unit_count"].as_u64().unwrap() >= 1);
+    assert_eq!(uploaded["content_format"], "web_markdown");
+
+    // 2. Duplicate check, Library list, Unit text, Raw download, Transcript
+    let dup: Value = client
+        .post(format!(
+            "http://{server}/api/reading/library/duplicate-check"
+        ))
+        .json(&json!({ "filename": "attention_notes.md" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dup["duplicate"], true);
+
+    let lib: Value = client
+        .get(format!(
+            "http://{server}/api/reading/library/materials?q=attention"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lib["total"], 1);
+
+    let unit1: Value = client
+        .get(format!(
+            "http://{server}/api/reading/materials/{mat_id}/units/1"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        unit1["text"]
+            .as_str()
+            .unwrap()
+            .contains("multi-head self-attention")
+    );
+
+    let raw_resp = client
+        .get(format!(
+            "http://{server}/api/reading/materials/{mat_id}/raw"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_resp.status(), StatusCode::OK);
+    assert!(
+        raw_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("Positional Encoding")
+    );
+
+    let tr: Value = client
+        .get(format!(
+            "http://{server}/api/reading/materials/{mat_id}/transcript"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!tr["segments"].as_array().unwrap().is_empty());
+
+    // 3. Annotations, Position, Bookmarks, Markdown Export
+    let ann: Value = client
+        .put(format!(
+            "http://{server}/api/reading/materials/{mat_id}/annotations"
+        ))
+        .json(&json!({
+            "locator": 1,
+            "kind": "highlight",
+            "color": "blue",
+            "quote": "multi-head self-attention mechanisms",
+            "note": "Core transformer innovation"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ann_id = ann["id"].as_str().unwrap().to_string();
+    assert_eq!(ann["color"], "blue");
+
+    let pos: Value = client
+        .put(format!(
+            "http://{server}/api/reading/materials/{mat_id}/position"
+        ))
+        .json(&json!({ "locator": 1, "source_anchor": "p1", "percentage": 55.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pos["percentage"], 55.0);
+
+    let bm: Value = client
+        .post(format!(
+            "http://{server}/api/reading/materials/{mat_id}/bookmarks"
+        ))
+        .json(&json!({ "locator": 1, "label": "Self-Attention intro" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bm_id = bm["bookmark_id"].as_str().unwrap().to_string();
+
+    let exp = client
+        .get(format!(
+            "http://{server}/api/reading/materials/{mat_id}/export?fmt=markdown"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp.status(), StatusCode::OK);
+    let exp_text = exp.text().await.unwrap();
+    assert!(exp_text.contains("Core transformer innovation"));
+
+    // 4. Workspace tabs, ask-hint, sessions & links, organize notes, export notebook
+    let ws_created: Value = client
+        .post(format!("http://{server}/api/reading/workspaces"))
+        .json(&json!({ "title": "Transformer Reading Table", "color": "blue" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws_created["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let add_tab: Value = client
+        .post(format!(
+            "http://{server}/api/reading/workspaces/{ws_id}/materials"
+        ))
+        .json(&json!({ "material_id": mat_id, "pinned": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add_tab["ok"], true);
+
+    let set_act: Value = client
+        .put(format!(
+            "http://{server}/api/reading/workspaces/{ws_id}/materials/{mat_id}/active"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set_act["active_material_id"], mat_id);
+
+    let hint: Value = client
+        .get(format!(
+            "http://{server}/api/reading/workspaces/{ws_id}/ask-hint"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hint["hint"].as_str().unwrap().contains("attention_notes"));
+
+    let s1: Value = client
+        .post(format!(
+            "http://{server}/api/reading/workspaces/{ws_id}/sessions"
+        ))
+        .json(&json!({ "title": "Discussion 1", "active_material_id": mat_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid1 = s1["session_id"].as_str().unwrap().to_string();
+
+    let s2: Value = client
+        .post(format!(
+            "http://{server}/api/reading/workspaces/{ws_id}/sessions"
+        ))
+        .json(&json!({ "title": "Discussion 2" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid2 = s2["session_id"].as_str().unwrap().to_string();
+
+    let linked: Value = client
+        .post(format!(
+            "http://{server}/api/reading/workspaces/{ws_id}/sessions/{sid1}/links"
+        ))
+        .json(&json!({ "target_session_id": sid2, "relation": "follow_up" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(linked["relation"], "follow_up");
+
+    let organized: Value = client
+        .post(format!(
+            "http://{server}/api/reading/workspaces/{ws_id}/notes/organize"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(organized["note_count"], 1);
+    assert!(
+        organized["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Core transformer innovation")
+    );
+
+    let nb_out: Value = client
+        .post(format!(
+            "http://{server}/api/reading/workspaces/{ws_id}/notebook"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        nb_out["notebook_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("nb_reading_")
+    );
+
+    // 5. Reading Extensions: list, read-aloud, vocabulary extract, quiz answer + rewards
+    let exts: Value = client
+        .get(format!("http://{server}/api/reading/extensions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exts.as_array().unwrap().len(), 5);
+
+    let tts_resp = client
+        .post(format!(
+            "http://{server}/api/reading/materials/{mat_id}/read-aloud"
+        ))
+        .json(&json!({ "locator": 1, "mock_tts": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tts_resp.status(), StatusCode::OK);
+    assert_eq!(
+        tts_resp.headers().get("content-type").unwrap(),
+        "audio/mpeg"
+    );
+
+    let vocab: Value = client
+        .post(format!(
+            "http://{server}/api/reading/materials/{mat_id}/extensions/vocabulary/actions/extract"
+        ))
+        .json(&json!({ "locator": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!vocab["terms"].as_array().unwrap().is_empty());
+
+    let q_ans: Value = client
+        .post(format!(
+            "http://{server}/api/reading/materials/{mat_id}/extensions/quiz/answers"
+        ))
+        .json(&json!({ "question_id": "rq_1_1", "is_correct": true, "locator": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_ans["earned_xp"], 15);
+
+    let rewards: Value = client
+        .get(format!(
+            "http://{server}/api/reading/materials/{mat_id}/quiz/rewards"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rewards["xp"], 15);
+    assert_eq!(rewards["streak"], 1);
+
+    // 6. Clean up annotation, bookmark, and material
+    assert_eq!(
+        client
+            .delete(format!(
+                "http://{server}/api/reading/materials/{mat_id}/annotations/{ann_id}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .delete(format!(
+                "http://{server}/api/reading/materials/{mat_id}/bookmarks/{bm_id}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let del_mat: Value = client
+        .delete(format!("http://{server}/api/reading/materials/{mat_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_mat["deleted"], true);
+}
+
+#[tokio::test]
+async fn handles_phase5c_standalone_book_studio_full_lifecycle_blocks_chapters_captures_and_edits()
+{
+    let dir = tempdir().unwrap();
+    let server = start_standalone_server(RuntimePaths::with_home(dir.path())).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Health, Estimate Basis, Block Types
+    let health: Value = client
+        .get(format!("http://{server}/api/books/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "healthy");
+
+    let basis: Value = client
+        .get(format!(
+            "http://{server}/api/books/estimate-basis?depth=deep"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(basis["depth"], "deep");
+
+    let btypes: Value = client
+        .get(format!("http://{server}/api/books/block-types"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(btypes["block_types"].as_array().unwrap().len() >= 10);
+
+    // 2. Stage 1 Create -> Stage 2 Confirm Proposal (+ 409 CAS check) -> Stage 3 Confirm Spine -> Compile Page
+    let created: Value = client
+        .post(format!("http://{server}/api/books"))
+        .json(&json!({
+            "user_intent": "Quantum Mechanics Primer",
+            "language": "en",
+            "depth": "standard"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let book_id = created["book"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["book"]["status"], "draft");
+
+    // Stale expected_revision must return 409 Conflict
+    let conflict = client
+        .post(format!("http://{server}/api/books/confirm-proposal"))
+        .json(&json!({ "book_id": book_id, "expected_revision": 99 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    let prop_ok: Value = client
+        .post(format!("http://{server}/api/books/confirm-proposal"))
+        .json(&json!({ "book_id": book_id, "expected_revision": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prop_ok["spine"]["chapters"].as_array().unwrap().len(), 3);
+    let rev = prop_ok["book_revision"].as_i64().unwrap();
+
+    let spine_ok: Value = client
+        .post(format!("http://{server}/api/books/confirm-spine"))
+        .json(&json!({ "book_id": book_id, "auto_compile": false, "expected_revision": rev }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let page_id = spine_ok["pages"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(spine_ok["pages"][0]["status"], "pending");
+
+    let compiled: Value = client
+        .post(format!("http://{server}/api/books/compile-page"))
+        .json(&json!({ "book_id": book_id, "page_id": page_id, "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compiled["page"]["status"], "ready");
+    let first_block_id = compiled["page"]["blocks"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Block mutations: insert, update, move, change-type, regenerate, delete
+    let ins: Value = client
+        .post(format!("http://{server}/api/books/insert-block"))
+        .json(&json!({
+            "book_id": book_id,
+            "page_id": page_id,
+            "block_type": "user_note",
+            "params": { "title": "My Note", "body": "Wave-particle duality" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_blk_id = ins["block"]["id"].as_str().unwrap().to_string();
+
+    let upd: Value = client
+        .post(format!("http://{server}/api/books/update-block"))
+        .json(&json!({
+            "book_id": book_id,
+            "page_id": page_id,
+            "block_id": new_blk_id,
+            "body": "Updated duality note"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd["block"]["body"], "Updated duality note");
+
+    let changed: Value = client
+        .post(format!("http://{server}/api/books/change-block-type"))
+        .json(&json!({
+            "book_id": book_id,
+            "page_id": page_id,
+            "block_id": new_blk_id,
+            "new_type": "callout"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(changed["block"]["type"], "callout");
+
+    assert_eq!(
+        client
+            .post(format!("http://{server}/api/books/move-block"))
+            .json(&json!({
+                "book_id": book_id,
+                "page_id": page_id,
+                "block_id": new_blk_id,
+                "new_position": 0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        client
+            .post(format!("http://{server}/api/books/delete-block"))
+            .json(&json!({
+                "book_id": book_id,
+                "page_id": page_id,
+                "block_id": new_blk_id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 4. Chapters CRUD + move
+    let ch_add: Value = client
+        .post(format!("http://{server}/api/books/{book_id}/chapters"))
+        .json(&json!({ "title": "Quantum Entanglement", "content_type": "theory" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch_id = ch_add["chapter"]["id"].as_str().unwrap().to_string();
+
+    let ch_patch: Value = client
+        .patch(format!(
+            "http://{server}/api/books/{book_id}/chapters/{ch_id}"
+        ))
+        .json(&json!({ "title": "Bell Inequalities & Entanglement" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ch_patch["chapter"]["title"],
+        "Bell Inequalities & Entanglement"
+    );
+
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{server}/api/books/{book_id}/chapters/{ch_id}/move"
+            ))
+            .json(&json!({ "new_position": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .delete(format!(
+                "http://{server}/api/books/{book_id}/chapters/{ch_id}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 5. Learning captures, deep-dive, quiz-attempt, progress/visit, progress/bookmark, supplement
+    let cap: Value = client
+        .post(format!(
+            "http://{server}/api/books/{book_id}/learning-captures"
+        ))
+        .json(&json!({
+            "page_id": page_id,
+            "block_id": first_block_id,
+            "source_text": "Superposition principle",
+            "user_note": "Review Hilbert space"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cap_id = cap["capture"]["id"].as_str().unwrap().to_string();
+
+    let cap_upd: Value = client
+        .patch(format!(
+            "http://{server}/api/books/{book_id}/learning-captures/{cap_id}"
+        ))
+        .json(&json!({ "status": "resolved" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cap_upd["capture"]["version"], 2);
+
+    let dd: Value = client
+        .post(format!("http://{server}/api/books/deep-dive"))
+        .json(&json!({
+            "book_id": book_id,
+            "parent_page_id": page_id,
+            "topic": "Dirac Bra-Ket Notation"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        dd["page"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("Dirac Bra-Ket")
+    );
+
+    let visit: Value = client
+        .post(format!("http://{server}/api/books/progress/visit"))
+        .json(&json!({ "book_id": book_id, "page_id": page_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(visit["progress"]["last_page_id"], page_id);
+
+    let bmark: Value = client
+        .post(format!("http://{server}/api/books/progress/bookmark"))
+        .json(&json!({ "book_id": book_id, "page_id": page_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bmark["progress"]["bookmarks"].as_array().unwrap().len(), 1);
+
+    // 6. Proposal-only Edits: preview -> list -> apply -> undo
+    let preview: Value = client
+        .post(format!("http://{server}/api/books/{book_id}/edits/preview"))
+        .json(&json!({
+            "page_id": page_id,
+            "block_id": first_block_id,
+            "body": "Proposed clearer derivation."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let edit_id = preview["edit"]["edit_id"].as_str().unwrap().to_string();
+    let cur_rev = preview["book_revision"].as_i64().unwrap();
+
+    let applied: Value = client
+        .post(format!(
+            "http://{server}/api/books/{book_id}/edits/{edit_id}/apply"
+        ))
+        .json(&json!({ "expected_revision": cur_rev }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(applied["edit"]["status"], "applied");
+    assert_eq!(
+        applied["page"]["blocks"][0]["body"],
+        "Proposed clearer derivation."
+    );
+    let next_rev = applied["book_revision"].as_i64().unwrap();
+
+    let undone: Value = client
+        .post(format!(
+            "http://{server}/api/books/{book_id}/edits/{edit_id}/undo"
+        ))
+        .json(&json!({ "expected_revision": next_rev }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undone["edit"]["status"], "reverted");
+    assert_ne!(
+        undone["page"]["blocks"][0]["body"],
+        "Proposed clearer derivation."
+    );
+
+    // 7. Export, Health, Pause, Resume, Delete
+    let exp = client
+        .get(format!("http://{server}/api/books/{book_id}/export"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp.status(), StatusCode::OK);
+    assert!(
+        exp.text()
+            .await
+            .unwrap()
+            .contains("# Quantum Mechanics Primer")
+    );
+
+    let bhealth: Value = client
+        .get(format!("http://{server}/api/books/{book_id}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bhealth["log_health"]["healthy"], true);
+
+    assert_eq!(
+        client
+            .post(format!("http://{server}/api/books/pause"))
+            .json(&json!({ "book_id": book_id }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{server}/api/books/resume"))
+            .json(&json!({ "book_id": book_id }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let del: Value = client
+        .delete(format!("http://{server}/api/books/{book_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del["deleted"], true);
+}
+
+#[tokio::test]
+async fn handles_phase5c_standalone_ws_books_and_immersive_reading_capability_turn() {
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(dir.path());
+
+    // Mock LLM verifying `<reading_context>` injection for `immersive_reading`
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            let sys = body["messages"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let ok = sys.contains("<reading_context>")
+                && sys.contains("Bayesian Inference Notes")
+                && sys.contains("posterior probability");
+            let reply = if ok {
+                "According to section 1 of Bayesian Inference Notes, posterior probability updates the prior with likelihood."
+            } else {
+                "Missing reading context"
+            };
+            let events: Vec<Result<Event, Infallible>> = vec![
+                Ok(Event::default().data(format!(
+                    r#"{{"choices":[{{"delta":{{"content":"{reply}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":22,"completion_tokens":16,"total_tokens":38}}}}"#
+                ))),
+                Ok(Event::default().data("[DONE]")),
+            ];
+            Sse::new(futures_util::stream::iter(events))
+        }),
+    );
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, llm_app).await;
+    });
+
+    std::fs::create_dir_all(paths.settings_dir()).unwrap();
+    std::fs::write(
+        paths.settings_dir().join("model_catalog.json"),
+        json!({
+            "services": {
+                "llm": {
+                    "active_profile_id": "p_5c",
+                    "active_model_id": "m_5c",
+                    "profiles": [{
+                        "id": "p_5c",
+                        "binding": "openai",
+                        "api_format": "openai",
+                        "base_url": format!("http://{llm_addr}/v1"),
+                        "api_key": "sk-mock",
+                        "models": [{ "id": "m_5c", "model": "mock-5c" }]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = start_standalone_server(paths).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Test WS /ws/books end-to-end (ping, create, subscribe, confirm_proposal, confirm_spine)
+    let (mut bws, _) = connect_async(format!("ws://{server}/ws/books"))
+        .await
+        .unwrap();
+    bws.send(TungMsg::Text(json!({ "type": "ping" }).to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(recv_ws_json(&mut bws).await["type"], "pong");
+
+    bws.send(TungMsg::Text(
+        json!({ "type": "create", "user_intent": "Graph Theory Guide" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let st1 = recv_ws_json(&mut bws).await;
+    assert_eq!(st1["type"], "stage_start");
+    let res1 = recv_ws_json(&mut bws).await;
+    assert_eq!(res1["type"], "result");
+    assert_eq!(res1["action"], "create");
+    let ws_book_id = res1["data"]["book"]["id"].as_str().unwrap().to_string();
+
+    bws.send(TungMsg::Text(
+        json!({ "type": "subscribe", "book_id": ws_book_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recv_ws_json(&mut bws).await["type"], "subscribed");
+
+    bws.send(TungMsg::Text(
+        json!({ "type": "confirm_proposal", "book_id": ws_book_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_ws_json(&mut bws).await; // stage_start
+    let prop_res = recv_ws_json(&mut bws).await;
+    assert_eq!(prop_res["action"], "confirm_proposal");
+
+    bws.send(TungMsg::Text(
+        json!({ "type": "confirm_spine", "book_id": ws_book_id, "auto_compile": true })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_ws_json(&mut bws).await; // stage_start
+    let sp_res = recv_ws_json(&mut bws).await;
+    assert_eq!(sp_res["action"], "confirm_spine");
+    assert_eq!(sp_res["data"]["pages"][0]["status"], "ready");
+
+    // 2. Import a reading material via ZIM endpoint and run native `immersive_reading` on WS /ws
+    let mat: Value = client
+        .post(format!("http://{server}/api/reading/library/import-zim-article"))
+        .json(&json!({
+            "title": "Bayesian Inference Notes",
+            "markdown": "# Bayes Theorem\nBayes theorem computes the posterior probability from the prior and likelihood."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mat_id = mat["material_id"].as_str().unwrap().to_string();
+
+    let (mut ws, _) = connect_async(format!("ws://{server}/ws")).await.unwrap();
+    ws.send(TungMsg::Text(
+        json!({
+            "type": "start_turn",
+            "protocol_version": "2.0",
+            "capability": "immersive_reading",
+            "workspace_mode": "reading",
+            "reading_material_id": mat_id,
+            "config": { "reading_viewport": { "locator": 1, "selection": "posterior probability" } },
+            "content": "Explain Bayes theorem from this section."
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut reply = String::new();
+    loop {
+        let ev = recv_ws_json(&mut ws).await;
+        match ev["type"].as_str() {
+            Some("content") => reply.push_str(ev["content"].as_str().unwrap_or("")),
+            Some("done") => break,
+            Some("error") | Some("protocol_error") => {
+                panic!("unexpected immersive_reading error: {ev}")
+            }
+            _ => {}
+        }
+    }
+    assert!(reply.contains("posterior probability updates the prior"));
 }

@@ -9,6 +9,7 @@
 //! - Dual-mode `M-02` LightRAG entity/relation dual-level graph + external `lightrag-server` HTTP (`lightrag`)
 //! - Pure-Rust `M-04` hierarchical PageIndex tree search (`pageindex`) + dual-mode Reranker (`rerank`).
 
+pub mod chunk;
 pub mod embedder;
 pub mod index;
 pub mod lightrag;

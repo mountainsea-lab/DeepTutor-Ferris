@@ -12,6 +12,7 @@ deeptutor-auth = { path = "../deeptutor-auth" }
 deeptutor-config = { path = "../deeptutor-config" }
 deeptutor-docs = { path = "../deeptutor-docs" }
 deeptutor-fetch = { path = "../deeptutor-fetch" }
+deeptutor-media = { path = "../deeptutor-media" }
 deeptutor-partners = { path = "../deeptutor-partners" }
 deeptutor-rag = { path = "../deeptutor-rag" }
 deeptutor-store = { path = "../deeptutor-store" }

@@ -666,6 +666,7 @@ dependencies = [
  "deeptutor-config",
  "deeptutor-docs",
  "deeptutor-fetch",
+ "deeptutor-media",
  "deeptutor-partners",
  "deeptutor-rag",
  "deeptutor-store",
