@@ -8,6 +8,7 @@
 
 pub mod auth_routes;
 pub mod book_routes;
+pub mod business_tail_routes;
 pub mod co_writer_routes;
 pub mod cowriter_memory_adv_routes;
 pub mod dashboard_calendar_routes;
@@ -29,11 +30,13 @@ pub mod practice_routes;
 pub mod question_notebook_routes;
 pub mod reading_routes;
 pub mod sessions;
+pub mod settings_advanced_routes;
 pub mod settings_routes;
 pub mod subagent_routes;
 pub mod users_routes;
 pub mod video_tail_routes;
 pub mod workbench_routes;
+pub mod workspace_auth_multiuser_tail_routes;
 pub mod workspace_system_routes;
 
 use std::fs;

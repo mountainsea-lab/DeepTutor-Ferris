@@ -13,6 +13,9 @@ use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, patch, post, put};
+use deeptutor_core_routes::business_tail_routes::{
+    ManagedUpdateRequest, system_update_post_handler,
+};
 use deeptutor_core_routes::files_routes::{
     ApproveCreationPayload, LibraryListQuery, LibrarySearchQuery, WorkspaceFilesQuery,
     WsCreateFolderPayload, WsDeletePayload, WsRenamePayload, WsRestorePayload,
@@ -72,6 +75,8 @@ pub fn active_routes() -> Vec<&'static str> {
             "GET /files/attachments/{session_id}/{attachment_id}/{*filename}",
             "GET /files/library",
             "POST /files/library",
+            "GET /files/library/",
+            "POST /files/library/",
             "GET /files/library/search",
             "GET /files/library/{file_id}",
             "GET /files/library/{file_id}/download",
@@ -116,6 +121,7 @@ pub fn active_routes() -> Vec<&'static str> {
         routes.extend([
             "GET /api/system/status",
             "GET /api/system/update",
+            "POST /api/system/update",
             "POST /api/system/update/check",
             "PUT /api/system/update/settings",
             "POST /api/system/test/llm",
@@ -322,7 +328,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/system/update",
-            get(route_system_update_get).fallback(proxy_unported_method),
+            get(route_system_update_get)
+                .post(route_system_update_post)
+                .fallback(proxy_unported_method),
         )
         .route(
             "/api/system/update/check",
@@ -1125,6 +1133,21 @@ async fn route_system_update_settings_put(State(state): State<AppState>, req: Re
         Err(resp) => return resp,
     };
     system_update_settings_put_handler(user, state.core.settings.clone(), payload).await
+}
+
+async fn route_system_update_post(State(state): State<AppState>, req: Request) -> Response {
+    if unit_killed_to_original("SYSTEM_CORE") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let user = match state.core.auth.authenticate_headers(req.headers()) {
+        Ok(u) => u,
+        Err(rej) => return rej.into_response(),
+    };
+    let payload: ManagedUpdateRequest = match parse_json_body(req).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    system_update_post_handler(state.core.paths.clone(), user, payload).await
 }
 
 async fn route_system_test_llm(State(state): State<AppState>, req: Request) -> Response {

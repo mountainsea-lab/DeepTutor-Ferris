@@ -14,12 +14,15 @@
 //! - Space MCP (8 HTTP routes under `/api/space/mcp/*`)
 //! - Space CLI Apps (5 HTTP routes under `/api/space/cli-apps/*`)
 
+use std::collections::HashMap;
+
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post, put};
+use deeptutor_core_routes::business_tail_routes::plugins_dispatch_route_handler;
 use deeptutor_core_routes::cowriter_memory_adv_routes::{
     AnchorThreadPayload, AppendClipPayload, CoWriterAutoMarkPayload, CoWriterEditPayload,
     CoWriterReactEditPayload, CoWriterReviewPayload, CreateSuggestionPayload, LegacyRunModePayload,
@@ -218,6 +221,11 @@ pub fn active_routes() -> Vec<&'static str> {
             "GET /api/plugins/{plugin_id}/pages/{extension_id}",
             "GET /api/plugins/{plugin_id}/pages/{extension_id}/",
             "GET /api/plugins/{plugin_id}/pages/{extension_id}/assets/{*asset_path}",
+            "GET /api/plugins/{plugin_id}/{*plugin_path}",
+            "POST /api/plugins/{plugin_id}/{*plugin_path}",
+            "PUT /api/plugins/{plugin_id}/{*plugin_path}",
+            "PATCH /api/plugins/{plugin_id}/{*plugin_path}",
+            "DELETE /api/plugins/{plugin_id}/{*plugin_path}",
             "GET /api/skills/hub/catalog",
             "GET /api/skills/hub/detail",
             "POST /api/skills/install",
@@ -662,46 +670,17 @@ pub fn router() -> Router<AppState> {
                 .delete(route_memory_clear_snapshot_changes)
                 .fallback(proxy_unported_method),
         )
-        // ── Plugins Lifecycle & Sandboxed Pages ──────────────────────────
+        // ── Plugins Lifecycle, Sandboxed Pages & Managed HTTP Route Dispatch ──
+        // Unified under a single `{*rest}` catch-all to avoid Axum 0.8 (`matchit`)
+        // conflict between literal siblings (`info`, `enable`, `pages/...`) and `{*plugin_path}`.
         .route(
-            "/api/plugins/{plugin_id}/info",
-            get(route_plugins_info).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/approve",
-            post(route_plugins_approve).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/enable",
-            post(route_plugins_enable).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/disable",
-            post(route_plugins_disable).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/install",
-            post(route_plugins_install).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/rollback",
-            post(route_plugins_rollback).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/installation",
-            delete(route_plugins_uninstall).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/pages/{extension_id}",
-            get(route_plugins_redirect_page).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/pages/{extension_id}/",
-            get(route_plugins_get_page).fallback(proxy_unported_method),
-        )
-        .route(
-            "/api/plugins/{plugin_id}/pages/{extension_id}/assets/{*asset_path}",
-            get(route_plugins_get_page_asset).fallback(proxy_unported_method),
+            "/api/plugins/{plugin_id}/{*rest}",
+            get(route_plugins_unified_dispatch)
+                .post(route_plugins_unified_dispatch)
+                .put(route_plugins_unified_dispatch)
+                .patch(route_plugins_unified_dispatch)
+                .delete(route_plugins_unified_dispatch)
+                .fallback(proxy_unported_method),
         )
         // ── Skills Hub ───────────────────────────────────────────────────
         .route(
@@ -2339,6 +2318,96 @@ async fn route_memory_clear_snapshot_changes(
 }
 
 // ── Plugins, Skills Hub, Space MCP, Space CLI Apps Route Wrappers ────────
+
+async fn route_plugins_unified_dispatch(
+    State(state): State<AppState>,
+    Path((plugin_id, rest)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    if unit_killed_to_original("WORKBENCH") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let method = req.method().clone();
+    // 1. Known lifecycle endpoints
+    match (method.clone(), rest.as_str()) {
+        (Method::GET, "info") => {
+            return route_plugins_info(State(state), Path(plugin_id), req).await;
+        }
+        (Method::POST, "approve") => {
+            return route_plugins_approve(State(state), Path(plugin_id), req).await;
+        }
+        (Method::POST, "enable") => {
+            return route_plugins_enable(State(state), Path(plugin_id), req).await;
+        }
+        (Method::POST, "disable") => {
+            return route_plugins_disable(State(state), Path(plugin_id), req).await;
+        }
+        (Method::POST, "install") => {
+            return route_plugins_install(State(state), Path(plugin_id), req).await;
+        }
+        (Method::POST, "rollback") => {
+            return route_plugins_rollback(State(state), Path(plugin_id), req).await;
+        }
+        (Method::DELETE, "installation") => {
+            return route_plugins_uninstall(State(state), Path(plugin_id), req).await;
+        }
+        _ => {}
+    }
+
+    // 2. Known sandboxed frontend page endpoints (`pages/{ext}`, `pages/{ext}/`, `pages/{ext}/assets/{*path}`)
+    if method == Method::GET
+        && let Some(after_pages) = rest.strip_prefix("pages/")
+    {
+        if let Some((ext_id, asset_path)) = after_pages.split_once("/assets/") {
+            return route_plugins_get_page_asset(
+                State(state),
+                Path((plugin_id, ext_id.to_string(), asset_path.to_string())),
+                req,
+            )
+            .await;
+        }
+        if let Some(ext_id) = after_pages.strip_suffix('/')
+            && !ext_id.contains('/')
+            && !ext_id.is_empty()
+        {
+            return route_plugins_get_page(
+                State(state),
+                Path((plugin_id, ext_id.to_string())),
+                req,
+            )
+            .await;
+        }
+        if !after_pages.contains('/') && !after_pages.is_empty() {
+            return route_plugins_redirect_page(
+                State(state),
+                Path((plugin_id, after_pages.to_string())),
+                req,
+            )
+            .await;
+        }
+    }
+
+    // 3. Managed plugin HTTP route dispatch (`GET/POST/PUT/PATCH/DELETE /{plugin_id}/{*plugin_path}`)
+    if let Err(r) = require_user(&state, req.headers()) {
+        return r;
+    }
+    let query = Query::<HashMap<String, String>>::try_from_uri(req.uri())
+        .map(|Query(q)| q)
+        .unwrap_or_default();
+    let raw_body = axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024)
+        .await
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
+    plugins_dispatch_route_handler(
+        state.core.paths.clone(),
+        method,
+        plugin_id,
+        rest,
+        query,
+        raw_body,
+    )
+    .await
+}
 
 async fn route_plugins_info(
     State(state): State<AppState>,

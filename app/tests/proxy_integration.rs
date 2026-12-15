@@ -185,6 +185,10 @@ async fn start_mock_upstream() -> SocketAddr {
             post(|| async { Json(json!({"migrated": true, "via": "python_fallback"})) }),
         )
         .route(
+            "/api/sessions/{session_id}/_unported_probe",
+            post(|| async { Json(json!({"probed": true, "via": "python_fallback"})) }),
+        )
+        .route(
             "/api/settings/catalog",
             get(|| async { Json(json!({"catalog": {}, "via": "python_fallback"})) }),
         );
@@ -532,7 +536,7 @@ async fn exposes_front_door_status_and_dual_mode_boundaries() {
         .await
         .unwrap();
     assert_eq!(status["service"], "deeptutor-server");
-    assert_eq!(status["phase"], "phase-5e-complete-rust-parity");
+    assert_eq!(status["phase"], "phase-6a-100pct-openapi-parity");
     assert_eq!(status["mode"], "external_upstream");
     assert_eq!(status["permanent_boundaries"], 4);
     assert_eq!(status["replaceable_modules"], 15);
@@ -1085,10 +1089,11 @@ async fn serves_phase14_native_sessions_and_proxies_unported_delete_method() {
         .unwrap();
     assert_eq!(purged["purged"], true);
 
-    // 10. Unported POST /api/sessions/{id}/migrate-watching still proxies cleanly to Python
+    // 10. Unported sub-route under /api/sessions still proxies cleanly to Python in hybrid mode
+    // (Note: POST /api/sessions/{id}/migrate-watching was promoted to native Rust in Phase 6A.)
     let mig: Value = client
         .post(format!(
-            "http://{server}/api/sessions/sess_native_1/migrate-watching"
+            "http://{server}/api/sessions/sess_native_1/_unported_probe"
         ))
         .send()
         .await
@@ -9468,4 +9473,474 @@ async fn handles_phase5e_standalone_math_animator_video_lesson_capabilities_and_
         assert_eq!(comp["type"], "complete");
         assert_eq!(comp["total"], 1);
     }
+}
+
+#[tokio::test]
+async fn handles_phase6a_100pct_openapi_parity_end_to_end() {
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(dir.path());
+    let server = start_standalone_server(paths.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Front door phase + Settings aggregate / draft / presets / profile diff / apply / model capabilities
+    let status: Value = client
+        .get(format!("http://{server}/_front_door/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["phase"], "phase-6a-100pct-openapi-parity");
+
+    let all_settings: Value = client
+        .get(format!("http://{server}/api/settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(all_settings["ui"].is_object());
+    assert!(all_settings["catalog"].is_object());
+    assert!(all_settings["providers"]["llm"].is_array());
+
+    let presets: Value = client
+        .get(format!("http://{server}/api/settings/presets"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(presets["presets"].as_array().unwrap().len() >= 3);
+
+    let staged: Value = client
+        .post(format!(
+            "http://{server}/api/settings/presets/deep_research/draft"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(staged["preset"]["id"], "deep_research");
+    assert!(staged["draft"]["extensions"]["tools"]["enabled_tools"].is_array());
+
+    let profile: Value = client
+        .get(format!("http://{server}/api/settings/profile"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let diff: Value = client
+        .post(format!("http://{server}/api/settings/profile/diff"))
+        .json(&json!({
+            "schema_version": profile["schema_version"],
+            "profile": { "ui": { "theme": "dark" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff["has_changes"], true);
+
+    let applied_prov: Value = client
+        .post(format!("http://{server}/api/settings/apply/provider"))
+        .json(&json!({
+            "service": "llm",
+            "activate": true,
+            "active_model_id": "m-local",
+            "profile": {
+                "id": "p-local",
+                "binding": "ollama",
+                "base_url": "",
+                "models": [{ "id": "m-local", "model": "qwen2.5" }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        applied_prov["catalog"]["services"]["llm"]["active_profile_id"],
+        "p-local"
+    );
+
+    let caps: Value = client
+        .post(format!("http://{server}/api/settings/model-capabilities"))
+        .json(&json!({ "binding": "openai", "model": "o3-mini" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(caps["defaults"]["reasoning"], true);
+
+    // 2. Service connectivity test runner (start -> SSE events -> cancel)
+    let started_test: Value = client
+        .post(format!("http://{server}/api/settings/tests/llm/start"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = started_test["run_id"].as_str().unwrap();
+    let sse_resp = client
+        .get(format!(
+            "http://{server}/api/settings/tests/llm/{run_id}/events"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_body = sse_resp.text().await.unwrap();
+    assert!(sse_body.contains("started"));
+
+    // 3. Document Parsing, MinerU & Provider OAuth Device Flows
+    let dp: Value = client
+        .put(format!("http://{server}/api/settings/document-parsing"))
+        .json(&json!({ "engine": "rust_builtin", "image_caption": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dp["engine"], "rust_builtin");
+    assert_eq!(dp["image_caption"], true);
+    let dp_test: Value = client
+        .post(format!(
+            "http://{server}/api/settings/document-parsing/test"
+        ))
+        .json(&json!({ "engine": "rust_builtin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dp_test["ok"], true);
+
+    let copilot_start: Value = client
+        .post(format!(
+            "http://{server}/api/settings/providers/github-copilot/auth/start"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(copilot_start["connection"], "authorizing");
+    assert_eq!(copilot_start["operation_state"], "waiting");
+    assert!(copilot_start["user_code"].as_str().is_some());
+
+    let codex_effort: Value = client
+        .post(format!(
+            "http://{server}/api/settings/providers/openai-codex/models/reasoning-effort"
+        ))
+        .json(&json!({ "model": "gpt-5.3-codex", "reasoning_effort": "high" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(codex_effort["reasoning_effort"], "high");
+
+    // 4. Workspace Data Discover, Export (real ZIP) & Recovery
+    let disc: Value = client
+        .get(format!(
+            "http://{server}/api/settings/workspace/data/discover"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(disc["features"].is_array());
+    let exported: Value = client
+        .post(format!(
+            "http://{server}/api/settings/workspace/data/export"
+        ))
+        .json(&json!({ "features": ["notebooks", "memory"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let op_id = exported["operation_id"].as_str().unwrap();
+    let zip_resp = client
+        .get(format!(
+            "http://{server}/api/settings/workspace/data/exports/{op_id}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zip_resp.status(), StatusCode::OK);
+    let zip_bytes = zip_resp.bytes().await.unwrap();
+    assert!(zip_bytes.starts_with(b"PK"));
+
+    // 5. Auth Bulk Import, Device Issue -> Device Login, Session Handoff & Guardian Learner Controls
+    let imported: Value = client
+        .post(format!("http://{server}/api/auth/users/import"))
+        .json(&json!({
+            "users": [{ "username": "student_6a", "password": "Password123!", "role": "user", "preset": "learner" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imported["created_count"], 1);
+    let learner_id = imported["created"][0]["id"].as_str().unwrap().to_string();
+
+    let issued = client
+        .post(format!("http://{server}/api/auth/devices"))
+        .json(&json!({
+            "user_id": learner_id,
+            "device_name": "Study iPad",
+            "expires_in_days": 30,
+            "daily_limit_minutes": 90
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    let issued_body: Value = issued.json().await.unwrap();
+    let dev_login: Value = client
+        .post(format!("http://{server}/api/auth/device-login"))
+        .json(&json!({
+            "pairing_code": issued_body["pairing_code"],
+            "pin": issued_body["pin"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dev_login["ok"], true);
+    assert!(dev_login["access_token"].as_str().is_some());
+
+    let handoff: Value = client
+        .post(format!("http://{server}/api/auth/session-handoff"))
+        .json(&json!({ "public_origin": "https://tutor.example.com" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let exch: Value = client
+        .post(format!("http://{server}/api/auth/session-handoff/exchange"))
+        .json(&json!({ "code": handoff["code"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let comp_ho: Value = client
+        .post(format!("http://{server}/api/auth/session-handoff/complete"))
+        .json(&json!({ "ticket": exch["ticket"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp_ho["ok"], true);
+
+    let rest_put: Value = client
+        .put(format!(
+            "http://{server}/api/multi-user/learners/{learner_id}/restrictions"
+        ))
+        .json(&json!({
+            "age_band": "teen",
+            "allow_upload": false,
+            "allowed_surfaces": ["chat", "reading"],
+            "extensions": ["quiz"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rest_put["restrictions"]["allow_upload"], false);
+    let report: Value = client
+        .get(format!(
+            "http://{server}/api/multi-user/learners/{learner_id}/guardian-report"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(report["learner"]["username"], "student_6a");
+
+    // 6. Business Tail (Sessions, Mastery, Subagents, Dashboard, Notebooks SSE, Calendar, System, Plugins Unified Dispatch)
+    let replaced: Value = client
+        .post(format!(
+            "http://{server}/api/sessions/submission-replacement"
+        ))
+        .json(&json!({
+            "original_submission_id": "sub-orig-1",
+            "request": { "capability": "chat", "content": "Quiz Session" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replaced["status"], "accepted");
+    let sid = replaced["session_id"].as_str().unwrap();
+
+    let mig_watch: Value = client
+        .post(format!(
+            "http://{server}/api/sessions/{sid}/migrate-watching"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mig_watch["ok"], true);
+
+    let quiz_res: Value = client
+        .post(format!("http://{server}/api/sessions/{sid}/quiz-results"))
+        .json(&json!({
+            "answers": [{ "question": "2+2?", "user_answer": "4", "correct_answer": "4", "is_correct": true }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(quiz_res["score_pct"], 100);
+
+    let ask_hint: Value = client
+        .get(format!("http://{server}/api/sessions/{sid}/ask-hint"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ask_hint["hint"].as_str().is_some());
+
+    let dash_entry: Value = client
+        .get(format!("http://{server}/api/dashboard/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dash_entry["id"], sid);
+
+    let mastery_nb: Value = client
+        .post(format!("http://{server}/api/mastery-paths/progress/book-6a/generate-from-notebook"))
+        .json(&json!({ "notebook_id": "nb-1", "records": [{ "title": "Eigenvalues", "summary": "Av = lambda v" }] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mastery_nb["ok"], true);
+
+    let lib_mastery: Value = client
+        .get(format!(
+            "http://{server}/api/dashboard/learning-library/mastery"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!lib_mastery["items"].as_array().unwrap().is_empty());
+
+    let sub_opts: Value = client
+        .get(format!("http://{server}/api/subagents/backends/options"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sub_opts["backends"].as_array().unwrap().len() >= 5);
+
+    let rt: Value = client
+        .get(format!("http://{server}/api/system/runtime"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rt["coordination_mode"], "in_process");
+    assert_eq!(rt["leader_healthy"], true);
+
+    let upd: Value = client
+        .post(format!("http://{server}/api/system/update"))
+        .json(&json!({ "confirmation": "update-and-restart" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd["ok"], true);
+
+    // Unified plugin dispatch: both `/info` and custom managed route work without Axum catch-all conflicts!
+    fs::write(
+        paths.settings_dir().join("plugins_registry.json"),
+        json!({
+            "plugins": {
+                "demo-plug": {
+                    "id": "demo-plug",
+                    "enabled": true,
+                    "extensions": [{ "id": "ping-ext", "kind": "http_route", "path": "/v1/ping", "methods": ["GET", "POST"] }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let plug_ping: Value = client
+        .post(format!(
+            "http://{server}/api/plugins/demo-plug/v1/ping?foo=bar"
+        ))
+        .json(&json!({ "hello": "world" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plug_ping["ok"], true);
+    assert_eq!(plug_ping["plugin_id"], "demo-plug");
+    assert_eq!(plug_ping["body"]["hello"], "world");
 }

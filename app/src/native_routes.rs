@@ -482,6 +482,7 @@ pub fn active_native_routes() -> Vec<&'static str> {
     routes.extend(crate::phase5c_routes::active_routes());
     routes.extend(crate::phase5d_routes::active_routes());
     routes.extend(crate::phase5e_routes::active_routes());
+    routes.extend(crate::phase6a_routes::active_routes());
     routes
 }
 
@@ -2102,6 +2103,7 @@ pub fn router() -> Router<AppState> {
         .merge(crate::phase5c_routes::router())
         .merge(crate::phase5d_routes::router())
         .merge(crate::phase5e_routes::router())
+        .merge(crate::phase6a_routes::router())
 }
 
 // ── Phase 2.3 Native /api/memory handlers ───────────────────────────
