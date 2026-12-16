@@ -46,11 +46,16 @@ impl ResolvedLlmProfile {
         {
             return Some(WireProtocol::GeminiGenerateContent);
         }
-        let openai_chat_ok = matches!(fmt.as_str(), "" | "auto" | "openai" | "chat_completions")
-            && (binding.is_empty()
-                || OPENAI_COMPAT_BINDINGS.contains(&binding.as_str())
-                || (matches!(binding.as_str(), "gemini" | "google")
-                    && base_lower.contains("/openai")));
+        let openai_chat_ok = matches!(
+            fmt.as_str(),
+            "" | "auto" | "openai" | "openai_chat" | "chat_completions" | "openai_responses"
+        ) && (binding.is_empty()
+            || OPENAI_COMPAT_BINDINGS.contains(&binding.as_str())
+            || (matches!(binding.as_str(), "gemini" | "google") && base_lower.contains("/openai"))
+            || !matches!(
+                binding.as_str(),
+                "anthropic" | "claude" | "gemini" | "google"
+            ));
         if openai_chat_ok {
             return Some(WireProtocol::OpenAiChatCompletions);
         }
@@ -84,6 +89,11 @@ const OPENAI_COMPAT_BINDINGS: &[&str] = &[
     "fireworks",
     "mistral",
     "xai",
+    "qwen",
+    "dashscope",
+    "modelgo",
+    "baichuan",
+    "stepfun",
 ];
 
 /// Decide whether a `start_turn` command should execute natively in Rust
@@ -296,25 +306,95 @@ pub fn resolve_from_catalog_file(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
 
-    let active_profile_id =
-        sel_profile.or_else(|| llm_service.get("active_profile_id").and_then(Value::as_str))?;
+    let active_profile_id = sel_profile.or_else(|| {
+        llm_service
+            .get("active_profile_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    });
     let profiles = llm_service.get("profiles")?.as_array()?;
-    let profile = profiles
-        .iter()
-        .find(|p| p.get("id").and_then(Value::as_str) == Some(active_profile_id))?;
+    let profile = match active_profile_id {
+        Some(pid) => profiles
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+            .or_else(|| profiles.first())?,
+        None => profiles.first()?,
+    };
 
-    // Optional linked connection entry (`connections[]`)
-    let connection = profile
-        .get("connection_id")
-        .and_then(Value::as_str)
-        .and_then(|cid| {
-            root.get("connections")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
-                })
+    let active_model_id = sel_model
+        .or_else(|| {
+            llm_service
+                .get("active_model_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            profile
+                .get("active_model_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            profile
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
         });
+
+    let selected_model_obj = profile
+        .get("models")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            if let Some(mid) = active_model_id {
+                arr.iter()
+                    .find(|m| {
+                        m.get("id").and_then(Value::as_str) == Some(mid)
+                            || m.get("model").and_then(Value::as_str) == Some(mid)
+                    })
+                    .or_else(|| arr.first())
+            } else {
+                arr.first()
+            }
+        });
+
+    // Optional linked connection entry (`connections[]`) via `connection_id` or `provider_ref.connection_id`
+    let conn_id = selected_model_obj
+        .and_then(|m| m.pointer("/provider_ref/connection_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .pointer("/provider_ref/connection_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            profile
+                .get("connection_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+    let connection = conn_id.and_then(|cid| {
+        root.get("connections")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+            })
+    });
+
+    let extract_key_str = |val: Option<&Value>| -> Option<String> {
+        match val {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(str::to_string),
+            _ => None,
+        }
+    };
 
     let pick_str = |key: &str| -> String {
         profile
@@ -333,37 +413,36 @@ pub fn resolve_from_catalog_file(
     };
 
     let base_url = pick_str("base_url");
-    let api_key = pick_str("api_key");
-    let binding = pick_str("binding");
+    let api_key = extract_key_str(profile.get("api_key"))
+        .or_else(|| extract_key_str(connection.and_then(|c| c.get("api_key"))))
+        .unwrap_or_default();
+    let binding = {
+        let b = pick_str("binding");
+        if !b.is_empty() {
+            b
+        } else {
+            connection
+                .and_then(|c| c.get("provider"))
+                .and_then(Value::as_str)
+                .unwrap_or("openai")
+                .trim()
+                .to_string()
+        }
+    };
     let api_format = pick_str("api_format");
 
-    let active_model_id = sel_model
-        .or_else(|| llm_service.get("active_model_id").and_then(Value::as_str))
-        .or_else(|| profile.get("active_model_id").and_then(Value::as_str))
-        .or_else(|| profile.get("model").and_then(Value::as_str));
-
     // Resolve model string from `models[]` entry or direct `model` field.
-    let model = if let Some(mid) = active_model_id {
-        profile
-            .get("models")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter().find(|m| {
-                    m.get("id").and_then(Value::as_str) == Some(mid)
-                        || m.get("model").and_then(Value::as_str) == Some(mid)
-                })
-            })
-            .and_then(|m| {
-                m.get("model")
-                    .or_else(|| m.get("id"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or(mid)
-            .trim()
-            .to_string()
-    } else {
-        pick_str("model")
-    };
+    let model = selected_model_obj
+        .and_then(|m| {
+            m.get("model")
+                .or_else(|| m.get("id"))
+                .and_then(Value::as_str)
+        })
+        .or(active_model_id)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| pick_str("model"));
 
     let mut extra_headers = HashMap::new();
     if let Some(hdrs) = profile

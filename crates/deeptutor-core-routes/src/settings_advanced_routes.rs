@@ -974,54 +974,225 @@ pub async fn settings_apply_registry_handler(
             }
         }
         "provider" | "profile" => {
-            if let Some(svc_obj) = proposed
-                .as_object_mut()
-                .and_then(|o| {
-                    o.entry("services")
-                        .or_insert_with(|| json!({}))
-                        .as_object_mut()
-                })
-                .and_then(|s| {
-                    s.entry(svc_name.clone())
-                        .or_insert_with(|| json!({ "profiles": [] }))
-                        .as_object_mut()
-                })
-                && let Some(profiles) = svc_obj
-                    .entry("profiles")
-                    .or_insert_with(|| json!([]))
-                    .as_array_mut()
-            {
-                if payload.delete {
-                    if let Some(pid) = &payload.profile_id {
-                        profiles
-                            .retain(|p| p.get("id").and_then(Value::as_str) != Some(pid.as_str()));
+            let ref_conn_id = payload
+                .target_ref
+                .as_ref()
+                .and_then(|r| r.get("connection_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(cid) = ref_conn_id {
+                if let Some(arr) = proposed.as_object_mut().and_then(|o| {
+                    o.entry("connections")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                }) {
+                    if payload.delete {
+                        arr.retain(|c| c.get("id").and_then(Value::as_str) != Some(cid.as_str()));
+                    } else if let Some(mut fields) =
+                        payload.fields.clone().or(payload.config.clone())
+                    {
+                        if let Some(existing) = arr
+                            .iter_mut()
+                            .find(|c| c.get("id").and_then(Value::as_str) == Some(cid.as_str()))
+                        {
+                            if let (Some(dst), Some(src)) =
+                                (existing.as_object_mut(), fields.as_object())
+                            {
+                                for (k, v) in src {
+                                    dst.insert(k.clone(), v.clone());
+                                }
+                            }
+                        } else {
+                            if let Some(obj) = fields.as_object_mut() {
+                                obj.entry("id").or_insert_with(|| json!(cid));
+                            }
+                            arr.push(fields);
+                        }
                     }
-                } else if let Some(fields) = payload.fields.clone().or(payload.config.clone()) {
-                    upsert_by_id(profiles, fields);
+                }
+            } else {
+                let target_svc = payload
+                    .target_ref
+                    .as_ref()
+                    .and_then(|r| r.get("service"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| svc_name.clone());
+                let target_pid = payload.profile_id.clone().or_else(|| {
+                    payload
+                        .target_ref
+                        .as_ref()
+                        .and_then(|r| r.get("profile_id"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                });
+                if let Some(svc_obj) = proposed
+                    .as_object_mut()
+                    .and_then(|o| {
+                        o.entry("services")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                    })
+                    .and_then(|s| {
+                        s.entry(target_svc)
+                            .or_insert_with(|| json!({ "profiles": [] }))
+                            .as_object_mut()
+                    })
+                    && let Some(profiles) = svc_obj
+                        .entry("profiles")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                {
+                    if payload.delete {
+                        if let Some(pid) = &target_pid {
+                            profiles.retain(|p| {
+                                p.get("id").and_then(Value::as_str) != Some(pid.as_str())
+                            });
+                        }
+                    } else if let Some(mut fields) =
+                        payload.fields.clone().or(payload.config.clone())
+                    {
+                        if let Some(pid) = target_pid.as_deref()
+                            && let Some(existing) = profiles
+                                .iter_mut()
+                                .find(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+                            && let (Some(dst), Some(src)) =
+                                (existing.as_object_mut(), fields.as_object())
+                        {
+                            for (k, v) in src {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        } else {
+                            if let Some(pid) = target_pid
+                                && let Some(obj) = fields.as_object_mut()
+                            {
+                                obj.entry("id").or_insert_with(|| json!(pid));
+                            }
+                            upsert_by_id(profiles, fields);
+                        }
+                    }
                 }
             }
         }
         "model" => {
-            if let Some(pid) = &payload.profile_id
-                && let Some(profiles) = proposed
-                    .pointer_mut(&format!("/services/{svc_name}/profiles"))
-                    .and_then(Value::as_array_mut)
-                && let Some(prof) = profiles
-                    .iter_mut()
-                    .find(|p| p.get("id").and_then(Value::as_str) == Some(pid.as_str()))
-                && let Some(models) = prof.as_object_mut().and_then(|o| {
-                    o.entry("models")
+            if let Some(pid) = &payload.profile_id {
+                let model_ref = payload
+                    .model
+                    .as_ref()
+                    .or(payload.config.as_ref())
+                    .and_then(|v| v.get("provider_ref"))
+                    .cloned();
+                let owner_conn = model_ref
+                    .as_ref()
+                    .and_then(|r| r.get("connection_id"))
+                    .and_then(Value::as_str)
+                    .and_then(|cid| {
+                        proposed
+                            .get("connections")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+                                    .cloned()
+                            })
+                    });
+
+                let mut added_model_id: Option<String> = None;
+                if let Some(svc_obj) = proposed
+                    .pointer_mut(&format!("/services/{svc_name}"))
+                    .and_then(Value::as_object_mut)
+                {
+                    if let Some(profiles) = svc_obj
+                        .entry("profiles")
                         .or_insert_with(|| json!([]))
                         .as_array_mut()
-                })
-            {
-                if payload.delete {
-                    if let Some(mid) = &payload.model_id {
-                        models
-                            .retain(|m| m.get("id").and_then(Value::as_str) != Some(mid.as_str()));
+                    {
+                        if !payload.delete
+                            && !profiles
+                                .iter()
+                                .any(|p| p.get("id").and_then(Value::as_str) == Some(pid.as_str()))
+                        {
+                            let owner_name = owner_conn
+                                .as_ref()
+                                .and_then(|c| c.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let owner_binding = model_ref
+                                .as_ref()
+                                .and_then(|r| r.get("binding"))
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    owner_conn
+                                        .as_ref()
+                                        .and_then(|c| c.get("provider"))
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or("custom");
+                            let mut new_prof = json!({
+                                "id": pid,
+                                "name": owner_name,
+                                "binding": owner_binding,
+                                "models": [],
+                            });
+                            if let Some(pref) = model_ref.clone() {
+                                if let Some(cid) = pref.get("connection_id").and_then(Value::as_str)
+                                {
+                                    new_prof["connection_id"] = json!(cid);
+                                }
+                                new_prof["provider_ref"] = pref;
+                            }
+                            profiles.push(new_prof);
+                        }
+
+                        if let Some(prof) = profiles
+                            .iter_mut()
+                            .find(|p| p.get("id").and_then(Value::as_str) == Some(pid.as_str()))
+                            && let Some(models) = prof.as_object_mut().and_then(|o| {
+                                o.entry("models")
+                                    .or_insert_with(|| json!([]))
+                                    .as_array_mut()
+                            })
+                        {
+                            if payload.delete {
+                                if let Some(mid) = &payload.model_id {
+                                    models.retain(|m| {
+                                        m.get("id").and_then(Value::as_str) != Some(mid.as_str())
+                                    });
+                                }
+                            } else if let Some(mut model) =
+                                payload.model.clone().or(payload.fields.clone())
+                            {
+                                let mid = payload
+                                    .model_id
+                                    .clone()
+                                    .or_else(|| {
+                                        model.get("id").and_then(Value::as_str).map(String::from)
+                                    })
+                                    .unwrap_or_default();
+                                if let Some(obj) = model.as_object_mut()
+                                    && !mid.is_empty()
+                                {
+                                    obj.insert("id".to_string(), json!(mid));
+                                }
+                                if !mid.is_empty() {
+                                    added_model_id = Some(mid);
+                                }
+                                upsert_by_id(models, model);
+                            }
+                        }
                     }
-                } else if let Some(model) = payload.model.clone().or(payload.fields.clone()) {
-                    upsert_by_id(models, model);
+                    let cur_active = svc_obj
+                        .get("active_profile_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !payload.delete && cur_active.is_empty() {
+                        svc_obj.insert("active_profile_id".to_string(), json!(pid));
+                        if let Some(mid) = added_model_id {
+                            svc_obj.insert("active_model_id".to_string(), json!(mid));
+                        }
+                    }
                 }
             }
         }
@@ -1061,7 +1232,7 @@ pub async fn settings_apply_registry_handler(
                 }
             }
         }
-        "task" => {
+        "task" | "task_choice" => {
             if let Some(task_val) = payload.task.clone().or(payload.config.clone())
                 && let Some(services) = proposed.as_object_mut().and_then(|o| {
                     o.entry("services")
@@ -1069,7 +1240,16 @@ pub async fn settings_apply_registry_handler(
                         .as_object_mut()
                 })
             {
-                services.insert("task".to_string(), task_val);
+                let entry = services
+                    .entry("task".to_string())
+                    .or_insert_with(|| json!({ "mode": "inherit", "profiles": [] }));
+                if let (Some(dst), Some(src)) = (entry.as_object_mut(), task_val.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                } else {
+                    *entry = task_val;
+                }
             }
         }
         other => {
@@ -1502,12 +1682,45 @@ pub async fn settings_start_test_handler(
             .cloned();
 
         let (ok, message) = if let Some(prof) = profile {
+            let conn_id = prof
+                .pointer("/provider_ref/connection_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    prof.get("connection_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    prof.get("models")
+                        .and_then(Value::as_array)
+                        .and_then(|ms| ms.first())
+                        .and_then(|m| m.pointer("/provider_ref/connection_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                });
+            let conn = conn_id.and_then(|cid| {
+                catalog
+                    .get("connections")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+                    })
+            });
             let base_url = prof
                 .get("base_url")
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| conn.and_then(|c| c.get("base_url")).and_then(Value::as_str))
                 .unwrap_or("")
                 .trim_end_matches('/');
-            let api_key = prof.get("api_key").and_then(Value::as_str).unwrap_or("");
+            let api_key = prof
+                .get("api_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| conn.and_then(|c| c.get("api_key")).and_then(Value::as_str))
+                .unwrap_or("");
             if base_url.is_empty() {
                 (
                     true,

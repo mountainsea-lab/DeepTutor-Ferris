@@ -852,6 +852,48 @@ struct ResolvedServiceProfile {
     model: String,
 }
 
+fn extract_primary_key(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+fn resolve_connection_for_profile<'a>(
+    catalog: &'a Value,
+    profile: &'a Value,
+    model_obj: Option<&'a Value>,
+) -> Option<&'a Value> {
+    let conn_id = model_obj
+        .and_then(|m| m.pointer("/provider_ref/connection_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .pointer("/provider_ref/connection_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            profile
+                .get("connection_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })?;
+    catalog
+        .get("connections")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|c| c.get("id").and_then(Value::as_str) == Some(conn_id))
+}
+
 fn resolve_active_service(catalog: &Value, service_name: &str) -> Option<ResolvedServiceProfile> {
     let svc = catalog.get("services")?.get(service_name)?;
     let profiles = svc.get("profiles")?.as_array()?;
@@ -864,24 +906,40 @@ fn resolve_active_service(catalog: &Value, service_name: &str) -> Option<Resolve
         .find(|p| p.get("id").and_then(Value::as_str) == Some(active_id))
         .or_else(|| profiles.first())?;
 
-    // Inherit base_url/api_key/binding from referenced connection if present
-    let conn_id = profile
-        .get("connection_id")
+    let active_model_id = svc
+        .get("active_model_id")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .get("active_model_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("");
-    let conn = catalog
-        .get("connections")
+    let model_obj = profile
+        .get("models")
         .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|c| c.get("id").and_then(Value::as_str) == Some(conn_id))
+        .and_then(|ms| {
+            ms.iter()
+                .find(|m| {
+                    m.get("id").and_then(Value::as_str) == Some(active_model_id)
+                        || m.get("model").and_then(Value::as_str) == Some(active_model_id)
+                })
+                .or_else(|| ms.first())
         });
+
+    let conn = resolve_connection_for_profile(catalog, profile, model_obj);
 
     let binding = profile
         .get("binding")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .or_else(|| conn.and_then(|c| c.get("binding")).and_then(Value::as_str))
+        .or_else(|| {
+            conn.and_then(|c| c.get("binding").or_else(|| c.get("provider")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("openai")
         .to_string();
     let base_url = profile
@@ -891,25 +949,15 @@ fn resolve_active_service(catalog: &Value, service_name: &str) -> Option<Resolve
         .or_else(|| conn.and_then(|c| c.get("base_url")).and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
-    let api_key = profile
-        .get("api_key")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| conn.and_then(|c| c.get("api_key")).and_then(Value::as_str))
-        .unwrap_or("")
-        .to_string();
-    let active_model_id = profile
-        .get("active_model_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let model = profile
-        .get("models")
-        .and_then(Value::as_array)
-        .and_then(|ms| {
-            ms.iter()
-                .find(|m| m.get("id").and_then(Value::as_str) == Some(active_model_id))
-                .or_else(|| ms.first())
-        })
+    let api_key = {
+        let pk = extract_primary_key(profile.get("api_key"));
+        if !pk.is_empty() {
+            pk
+        } else {
+            extract_primary_key(conn.and_then(|c| c.get("api_key")))
+        }
+    };
+    let model = model_obj
         .and_then(|m| {
             m.get("model")
                 .or_else(|| m.get("id"))
@@ -1290,7 +1338,15 @@ pub struct ProviderProbePayload {
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
-    pub api_key: Option<String>,
+    pub api_key: Option<Value>,
+    #[serde(default)]
+    pub api_format: Option<String>,
+    #[serde(default)]
+    pub api_version: Option<String>,
+    #[serde(default)]
+    pub extra_headers: Option<Value>,
+    #[serde(default)]
+    pub proxy: Option<String>,
     #[serde(default)]
     pub connection_id: Option<String>,
     #[serde(default)]
@@ -1301,37 +1357,128 @@ fn default_service_llm() -> String {
     "llm".to_string()
 }
 
+fn load_draft_or_live_catalog(paths: &RuntimePaths) -> Value {
+    let live = load_raw_catalog(paths);
+    let draft_path = paths.settings_dir().join("settings_draft.json");
+    if let Ok(raw) = fs::read_to_string(&draft_path)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && let Some(draft_cat) = parsed.get("catalog").filter(|v| v.is_object())
+    {
+        return restore_catalog_secrets(draft_cat, &live);
+    }
+    live
+}
+
 fn resolve_probe_secret(
     paths: &RuntimePaths,
     service: &str,
     connection_id: Option<&str>,
     profile_id: Option<&str>,
-    raw_key: Option<&str>,
+    raw_key: Option<&Value>,
 ) -> String {
-    let key = raw_key.unwrap_or("").trim();
+    let key = extract_primary_key(raw_key);
     if key != SECRET_MASK {
-        return key.to_string();
+        return key;
     }
-    let current = load_raw_catalog(paths);
+    let current = load_draft_or_live_catalog(paths);
     if let Some(cid) = connection_id.filter(|s| !s.is_empty()) {
         let proposed = json!({ "connections": [{ "id": cid, "api_key": SECRET_MASK }] });
         let restored = restore_catalog_secrets(&proposed, &current);
-        return restored["connections"][0]["api_key"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        return extract_primary_key(restored.pointer("/connections/0/api_key"));
     }
     if let Some(pid) = profile_id.filter(|s| !s.is_empty()) {
         let proposed = json!({
             "services": { service: { "profiles": [{ "id": pid, "api_key": SECRET_MASK }] } }
         });
         let restored = restore_catalog_secrets(&proposed, &current);
-        return restored["services"][service]["profiles"][0]["api_key"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        return extract_primary_key(
+            restored.pointer(&format!("/services/{service}/profiles/0/api_key")),
+        );
     }
     String::new()
+}
+
+fn strip_inference_suffix(base: &str) -> &str {
+    let trimmed = base.trim().trim_end_matches('/');
+    for suffix in [
+        "/embeddings",
+        "/audio/speech",
+        "/audio/transcriptions",
+        "/images/generations",
+        "/videos/generations",
+        "/chat/completions",
+        "/responses",
+        "/messages",
+        "/api/embed",
+        "/api/embeddings",
+    ] {
+        if let Some(stripped) = trimmed.strip_suffix(suffix) {
+            return stripped;
+        }
+    }
+    trimmed
+}
+
+fn parse_extra_headers(raw: Option<&Value>) -> Result<Vec<(String, String)>, String> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    let obj_val = match val {
+        Value::Null => return Ok(Vec::new()),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(Vec::new());
+            }
+            serde_json::from_str::<Value>(t)
+                .map_err(|_| "Invalid extra headers JSON.".to_string())?
+        }
+        other => other.clone(),
+    };
+    let Some(map) = obj_val.as_object() else {
+        return Err("Extra headers must be a JSON object.".to_string());
+    };
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let Some(s) = v.as_str() else {
+            return Err("Extra headers must contain text values.".to_string());
+        };
+        if !k.trim().is_empty() {
+            out.push((k.trim().to_string(), s.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn extract_discovered_models(body: &Value) -> Vec<Value> {
+    let items: Option<&[Value]> = body
+        .pointer("/output/models")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("data").and_then(Value::as_array))
+        .or_else(|| body.get("models").and_then(Value::as_array))
+        .or_else(|| body.as_array())
+        .map(Vec::as_slice);
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut models = Vec::new();
+    for item in arr {
+        let id_opt = if let Some(s) = item.as_str() {
+            Some(s)
+        } else {
+            item.get("id")
+                .or_else(|| item.get("model"))
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+        };
+        if let Some(id) = id_opt.map(str::trim).filter(|s| !s.is_empty())
+            && seen.insert(id.to_string())
+        {
+            models.push(json!({ "id": id, "name": id }));
+        }
+    }
+    models
 }
 
 pub async fn settings_test_provider_handler(
@@ -1342,52 +1489,110 @@ pub async fn settings_test_provider_handler(
     if let Err(resp) = require_admin(&user) {
         return resp;
     }
+    let raw_key_str = extract_primary_key(payload.api_key.as_ref());
     let key = resolve_probe_secret(
         &paths,
         &payload.service,
         payload.connection_id.as_deref(),
         payload.profile_id.as_deref(),
-        payload.api_key.as_deref(),
+        payload.api_key.as_ref(),
     );
-    if payload.api_key.as_deref() == Some(SECRET_MASK) && (key.is_empty() || key == SECRET_MASK) {
+    if raw_key_str == SECRET_MASK && (key.is_empty() || key == SECRET_MASK) {
         return err_resp(
             StatusCode::BAD_REQUEST,
             "Saved credentials were not found. Enter the key again.",
         );
     }
-    let base = payload.base_url.trim().trim_end_matches('/');
+    let extra_headers = match parse_extra_headers(payload.extra_headers.as_ref()) {
+        Ok(h) => h,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, msg),
+    };
+    let base = strip_inference_suffix(&payload.base_url);
     if base.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "base_url is required.");
     }
-    let url = format!("{base}/models");
+    let valid_url = reqwest::Url::parse(base)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    if !valid_url {
+        return Json(json!({
+            "status": "invalid_url",
+            "models": [],
+            "ok": false,
+            "success": false,
+            "message": "Enter a valid HTTP or HTTPS provider address.",
+        }))
+        .into_response();
+    }
+
+    let binding_lower = payload.binding.trim().to_ascii_lowercase();
+    let fmt_lower = payload
+        .api_format
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    let url = if binding_lower == "ollama" {
+        format!("{}/api/tags", base.trim_end_matches("/v1"))
+    } else {
+        format!("{base}/models")
+    };
+
     let started = Instant::now();
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
         .build()
         .unwrap_or_default();
     let mut req = client.get(&url);
     if !key.is_empty() {
-        req = req.bearer_auth(&key);
+        if fmt_lower == "anthropic"
+            || binding_lower == "anthropic"
+            || binding_lower == "custom_anthropic"
+        {
+            req = req
+                .header("x-api-key", &key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.bearer_auth(&key);
+        }
+    }
+    for (hk, hv) in extra_headers {
+        req = req.header(hk, hv);
     }
     match req.send().await {
         Ok(resp) => {
             let st = resp.status();
+            let code = st.as_u16();
             let ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
             if st.is_success() {
+                let body: Value = resp.json().await.unwrap_or(Value::Null);
+                let models = extract_discovered_models(&body);
                 Json(json!({
+                    "status": "connected",
+                    "models": models,
+                    "http_status": code,
                     "ok": true,
                     "success": true,
-                    "status_code": st.as_u16(),
+                    "status_code": code,
                     "response_time_ms": ms,
                     "message": "Provider connection succeeded.",
                 }))
                 .into_response()
             } else {
+                let probe_status = match code {
+                    401 | 403 => "auth_error",
+                    404 | 405 | 501 => "unavailable",
+                    429 => "rate_limited",
+                    _ => "http_error",
+                };
                 let err_txt = resp.text().await.unwrap_or_default();
                 Json(json!({
+                    "status": probe_status,
+                    "models": [],
+                    "http_status": code,
                     "ok": false,
                     "success": false,
-                    "status_code": st.as_u16(),
+                    "status_code": code,
                     "response_time_ms": ms,
                     "message": format!("Provider returned HTTP {st}"),
                     "error": err_txt.chars().take(300).collect::<String>(),
@@ -1395,14 +1600,23 @@ pub async fn settings_test_provider_handler(
                 .into_response()
             }
         }
-        Err(e) => Json(json!({
-            "ok": false,
-            "success": false,
-            "response_time_ms": (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
-            "message": format!("Provider probe failed: {e}"),
-            "error": e.to_string(),
-        }))
-        .into_response(),
+        Err(e) => {
+            let probe_status = if e.is_timeout() {
+                "timeout"
+            } else {
+                "unreachable"
+            };
+            Json(json!({
+                "status": probe_status,
+                "models": [],
+                "ok": false,
+                "success": false,
+                "response_time_ms": (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                "message": format!("Provider probe failed: {e}"),
+                "error": e.to_string(),
+            }))
+            .into_response()
+        }
     }
 }
 
@@ -1414,7 +1628,7 @@ pub async fn settings_fetch_models_handler(
     if let Err(resp) = require_admin(&user) {
         return resp;
     }
-    let base = payload.base_url.trim().trim_end_matches('/');
+    let base = strip_inference_suffix(&payload.base_url);
     if base.is_empty() {
         return err_resp(
             StatusCode::BAD_REQUEST,
@@ -1426,7 +1640,7 @@ pub async fn settings_fetch_models_handler(
         &payload.service,
         payload.connection_id.as_deref(),
         payload.profile_id.as_deref(),
-        payload.api_key.as_deref(),
+        payload.api_key.as_ref(),
     );
     let url = format!("{base}/models");
     let client = reqwest::Client::builder()
@@ -1440,28 +1654,7 @@ pub async fn settings_fetch_models_handler(
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
             let body: Value = resp.json().await.unwrap_or(Value::Null);
-            let mut ids = BTreeSet::new();
-            let list = body
-                .get("data")
-                .and_then(Value::as_array)
-                .or_else(|| body.get("models").and_then(Value::as_array));
-            if let Some(arr) = list {
-                for item in arr {
-                    if let Some(id) = item
-                        .get("id")
-                        .or_else(|| item.get("name"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        ids.insert(id.to_string());
-                    }
-                }
-            }
-            let models: Vec<Value> = ids
-                .into_iter()
-                .map(|id| json!({ "id": id, "name": id }))
-                .collect();
+            let models = extract_discovered_models(&body);
             Json(json!({ "models": models })).into_response()
         }
         Ok(resp) => {
