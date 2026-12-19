@@ -227,17 +227,20 @@ enum KbAction {
     Index {
         /// Knowledge base folder name under `data/knowledge_bases/`.
         kb_name: String,
+        /// Also build/refresh the native LLM + community Knowledge Graph (`rust_knowledge_graph.json`).
+        #[arg(long)]
+        graph: bool,
         /// Output machine-readable JSON stats.
         #[arg(long)]
         json: bool,
     },
-    /// Search a local knowledge base (`rust_hybrid`, `lightrag`, `graphrag`, or `pageindex`) with optional rerank.
+    /// Search a local knowledge base (`rust_hybrid`, `lightrag`, `edgequake`, `graphrag`, or `pageindex`) with optional rerank.
     Search {
         /// Knowledge base folder name under `data/knowledge_bases/`.
         kb_name: String,
         /// Search query text.
         query: String,
-        /// Engine (`rust_hybrid`, `lightrag`, `graphrag`, or `pageindex`).
+        /// Engine (`rust_hybrid`, `lightrag`, `edgequake`, `graphrag`, or `pageindex`).
         #[arg(long, default_value = "rust_hybrid")]
         provider: String,
         /// Retrieval mode (`hybrid`, `bm25`, `vector`, `local`, `global`).
@@ -629,6 +632,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             }
             KbAction::Index {
                 kb_name,
+                graph: build_graph_flag,
                 json: as_json,
             } => {
                 if kb_name.trim().is_empty()
@@ -650,18 +654,77 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 let index = deeptutor_rag::index::HybridRagIndex::open_for_kb(&kb_dir)
                     .map_err(|e| e.to_string())?;
                 let client = reqwest::Client::builder()
+                    .no_proxy()
                     .connect_timeout(std::time::Duration::from_secs(15))
                     .build()
                     .map_err(|e| e.to_string())?;
+                let parse_cfg =
+                    deeptutor_docs::pipeline::DocumentParsingConfig::load_from_settings_dir(
+                        &paths.settings_dir(),
+                    );
+                if parse_cfg.engine != "rust_builtin" && kb_dir.join("raw").is_dir() {
+                    let raw_dir = kb_dir.join("raw");
+                    if let Ok(rd) = fs::read_dir(&raw_dir) {
+                        for ent in rd.flatten() {
+                            let p = ent.path();
+                            if p.is_file()
+                                && let Ok(bytes) = fs::read(&p)
+                                && let Ok(rel) = p.strip_prefix(&raw_dir)
+                            {
+                                let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                                let _ = deeptutor_docs::pipeline::parse_and_cache_kb_file(
+                                    &client, &parse_cfg, &kb_dir, &rel_posix, &bytes,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
                 let embedder = deeptutor_rag::embedder::resolve_active_embedding(&paths);
                 let stats = index
                     .sync_kb_directory(&kb_dir, &client, embedder.as_ref())
                     .await
                     .map_err(|e| e.to_string())?;
+                let graph_summary = if build_graph_flag {
+                    let raw_chunks = index.load_all_chunks().unwrap_or_default();
+                    let text_chunks: Vec<deeptutor_rag::chunk::TextChunk> = raw_chunks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (cid, _, fname, _, text))| {
+                            let len = text.len();
+                            let mut tc = deeptutor_rag::chunk::TextChunk::new(
+                                text, i, &kb_name, &fname, 0, len,
+                            );
+                            tc.id = cid;
+                            tc
+                        })
+                        .collect();
+                    let graph = deeptutor_rag::llm_graph::build_knowledge_graph_hybrid(
+                        &text_chunks,
+                        &paths.settings_dir(),
+                        &client,
+                        embedder.as_ref(),
+                        &deeptutor_rag::llm_graph::LlmGraphBuildOptions::default(),
+                    )
+                    .await;
+                    let _ = graph.save_to_kb(&kb_dir);
+                    Some(json!({
+                        "engine": graph.build_engine(),
+                        "entities": graph.entity_count(),
+                        "relationships": graph.relationship_count(),
+                        "communities": graph.communities().len(),
+                    }))
+                } else {
+                    None
+                };
                 if as_json {
+                    let mut out = serde_json::to_value(&stats).unwrap_or_else(|_| json!({}));
+                    if let (Some(obj), Some(gs)) = (out.as_object_mut(), graph_summary) {
+                        obj.insert("graph".to_string(), gs);
+                    }
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
+                        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
                     );
                 } else {
                     println!(
@@ -672,6 +735,15 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                         stats.total_chunks,
                         stats.embedded_chunks,
                     );
+                    if let Some(gs) = graph_summary {
+                        println!(
+                            "Knowledge Graph ({}): entities={} relationships={} communities={}",
+                            gs["engine"].as_str().unwrap_or("petgraph"),
+                            gs["entities"],
+                            gs["relationships"],
+                            gs["communities"],
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -714,8 +786,12 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 };
 
                 let (mut hits, label) = match prov.as_str() {
-                    "lightrag" | "lightrag_server" => {
-                        let eng = deeptutor_rag::lightrag::DualModeLightRag::from_env();
+                    "lightrag" | "lightrag_server" | "lightrag-server" | "edgequake" => {
+                        let eng = deeptutor_rag::lightrag::DualModeLightRag::from_env_and_settings(
+                            &paths.settings_dir(),
+                            Some(&kb_dir),
+                            Some(prov.as_str()),
+                        );
                         let res = eng
                             .search(
                                 &kb_dir,
@@ -728,7 +804,12 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                             )
                             .await
                             .map_err(|e| e.to_string())?;
-                        (res.hits, format!("lightrag/{}", res.engine))
+                        let prefix = if prov == "edgequake" || res.engine == "edgequake" {
+                            "edgequake"
+                        } else {
+                            "lightrag"
+                        };
+                        (res.hits, format!("{prefix}/{}", res.engine))
                     }
                     "pageindex" => {
                         let res = deeptutor_rag::pageindex::search_pageindex(
@@ -911,19 +992,42 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("document.bin");
-            let parser = deeptutor_docs::dual_mode::DualModeDocumentParser::from_env();
-            let doc = parser
-                .parse_bytes(filename, &bytes, max_chars)
-                .await
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()
                 .map_err(|e| e.to_string())?;
+            let cfg = deeptutor_docs::pipeline::DocumentParsingConfig::load_from_settings_dir(
+                &paths.settings_dir(),
+            );
+            let parsed = deeptutor_docs::pipeline::parse_document_with_config(
+                &client, &cfg, filename, &bytes, max_chars,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let doc = parsed.document;
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&json!({
+                        "title": doc.title,
+                        "format": doc.format,
+                        "engine": doc.engine,
+                        "truncated": doc.truncated,
+                        "text": doc.text,
+                        "pages": doc.pages,
+                        "outline": doc.outline,
+                        "pdf_inspection": parsed.pdf_inspection,
+                        "fallback_warning": parsed.fallback_warning,
+                    }))
+                    .map_err(|e| e.to_string())?
                 );
             } else {
                 if !doc.title.is_empty() {
                     println!("# {} ({}, engine={})\n", doc.title, doc.format, doc.engine);
+                }
+                if let Some(warn) = parsed.fallback_warning {
+                    eprintln!("warning: {warn}");
                 }
                 println!("{}", doc.text);
             }

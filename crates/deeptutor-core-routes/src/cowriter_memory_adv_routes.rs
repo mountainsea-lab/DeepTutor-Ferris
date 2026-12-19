@@ -2357,6 +2357,44 @@ pub async fn memory_apply_ops_handler(
 
 fn default_memory_settings() -> Map<String, Value> {
     let mut m = Map::new();
+    // Nested MemorySettingsDTO expected by `/settings/memory`, `/memory/l2`, and `/memory/l3`.
+    m.insert(
+        "update".to_string(),
+        json!({ "l2_budget": 20, "l3_budget": 20 }),
+    );
+    m.insert(
+        "audit".to_string(),
+        json!({ "l2_budget": 20, "l3_budget": 20 }),
+    );
+    m.insert(
+        "dedup".to_string(),
+        json!({ "iterations": 2, "auto_after_update": false }),
+    );
+    m.insert(
+        "merge".to_string(),
+        json!({
+            "auto_after_update": true,
+            "auto_after_audit": true,
+            "auto_after_dedup": true,
+        }),
+    );
+    m.insert(
+        "chunking".to_string(),
+        json!({
+            "overlap_ratio": 0.15,
+            "boundary": "paragraph",
+            "min_chunk_chars": 800,
+            "max_chunk_chars": 4000,
+        }),
+    );
+    m.insert(
+        "reference".to_string(),
+        json!({
+            "enforce_required": true,
+            "drop_invalid_refs": false,
+        }),
+    );
+    // Legacy flat fields preserved for backwards compatibility.
     m.insert("enabled".to_string(), json!(true));
     m.insert("auto_consolidate".to_string(), json!(false));
     m.insert("auto_interval_hours".to_string(), json!(24));
@@ -2366,6 +2404,21 @@ fn default_memory_settings() -> Map<String, Value> {
     m.insert("inject_l3_preferences".to_string(), json!(true));
     m.insert("inject_l3_recent".to_string(), json!(true));
     m
+}
+
+fn merge_memory_settings(dst: &mut Map<String, Value>, src: Map<String, Value>) {
+    for (k, v) in src {
+        match (dst.get_mut(&k), v) {
+            (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                for (nk, nv) in incoming {
+                    existing.insert(nk, nv);
+                }
+            }
+            (_, other) => {
+                dst.insert(k, other);
+            }
+        }
+    }
 }
 
 fn memory_settings_path(paths: &RuntimePaths, user: &CurrentUser) -> PathBuf {
@@ -2381,9 +2434,7 @@ pub async fn memory_get_settings_handler(paths: RuntimePaths, user: CurrentUser)
     if let Some(obj) =
         read_json_file(&memory_settings_path(&paths, &user)).and_then(|v| v.as_object().cloned())
     {
-        for (k, v) in obj {
-            merged.insert(k, v);
-        }
+        merge_memory_settings(&mut merged, obj);
     }
     Json(Value::Object(merged)).into_response()
 }
@@ -2396,13 +2447,9 @@ pub async fn memory_put_settings_handler(
     let path = memory_settings_path(&paths, &user);
     let mut merged = default_memory_settings();
     if let Some(obj) = read_json_file(&path).and_then(|v| v.as_object().cloned()) {
-        for (k, v) in obj {
-            merged.insert(k, v);
-        }
+        merge_memory_settings(&mut merged, obj);
     }
-    for (k, v) in payload {
-        merged.insert(k, v);
-    }
+    merge_memory_settings(&mut merged, payload);
     let val = Value::Object(merged.clone());
     if let Err(e) = write_json_file(&path, &val) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);

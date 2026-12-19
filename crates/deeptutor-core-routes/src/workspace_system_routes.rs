@@ -631,7 +631,15 @@ pub async fn agent_config_get_handler(agent_type: String) -> Response {
 
 fn default_capabilities_settings() -> Value {
     json!({
-        "chat": { "temperature": 0.7, "max_tokens": 8192 },
+        "chat": {
+            "temperature": 0.7,
+            "max_tokens": 8192,
+            "max_rounds": 10,
+            "stage_budgets": {
+                "exploring": 4096,
+                "responding": 4096,
+            }
+        },
         "solve": { "temperature": 0.3, "max_tokens": 8192, "max_rounds": 12, "max_replans": 2 },
         "research": {
             "temperature": 0.5,
@@ -1679,35 +1687,219 @@ pub async fn settings_llm_options_handler(paths: RuntimePaths) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let catalog = redact_catalog_secrets(&load_raw_catalog(&paths));
         let llm = catalog.get("services").and_then(|s| s.get("llm"));
-        let active_profile_id = llm
+        let configured_profile_id = llm
             .and_then(|l| l.get("active_profile_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let configured_model_id = llm
+            .and_then(|l| l.get("active_model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let connections = catalog
+            .get("connections")
+            .and_then(Value::as_array)
             .cloned()
-            .unwrap_or(Value::Null);
+            .unwrap_or_default();
         let profiles = llm
             .and_then(|l| l.get("profiles"))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mut options = Vec::new();
+
+        // Collect all raw `(profile_id, model_id, option_object)` tuples first so we
+        // can resolve the effective active default consistently with `resolve_active_llm`.
+        let mut raw_options: Vec<(String, String, serde_json::Map<String, Value>)> = Vec::new();
         for p in &profiles {
-            let pid = p.get("id").and_then(Value::as_str).unwrap_or("");
-            let binding = p.get("binding").and_then(Value::as_str).unwrap_or("openai");
-            let label = p.get("name").and_then(Value::as_str).unwrap_or(pid);
-            if let Some(ms) = p.get("models").and_then(Value::as_array) {
-                for m in ms {
-                    let mid = m.get("id").and_then(Value::as_str).unwrap_or("");
-                    let model_name = m.get("model").and_then(Value::as_str).unwrap_or(mid);
-                    options.push(json!({
-                        "profile_id": pid,
-                        "profile_name": label,
-                        "binding": binding,
-                        "model_id": mid,
-                        "model": model_name,
-                    }));
+            let pid = p
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if pid.is_empty() {
+                continue;
+            }
+            let profile_name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pid);
+            let prof_conn_id = p
+                .pointer("/provider_ref/connection_id")
+                .or_else(|| p.get("connection_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let models_arr = p
+                .get("models")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            let build_opt = |m: &Value, mid: &str, model_id_str: &str, display_name: &str| {
+                let conn_id = m
+                    .pointer("/provider_ref/connection_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(prof_conn_id);
+                let conn = conn_id.and_then(|cid| {
+                    connections
+                        .iter()
+                        .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+                });
+                let binding = m
+                    .pointer("/provider_ref/binding")
+                    .or_else(|| p.pointer("/provider_ref/binding"))
+                    .or_else(|| p.get("binding"))
+                    .or_else(|| conn.and_then(|c| c.get("provider")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("openai");
+                let provider_label = conn
+                    .and_then(|c| c.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(profile_name);
+
+                let mut obj = serde_json::Map::new();
+                obj.insert("profile_id".to_string(), json!(pid));
+                obj.insert("profile_name".to_string(), json!(profile_name));
+                obj.insert("binding".to_string(), json!(binding));
+                obj.insert("provider".to_string(), json!(binding));
+                obj.insert("provider_label".to_string(), json!(provider_label));
+                obj.insert("model_id".to_string(), json!(mid));
+                obj.insert("model".to_string(), json!(model_id_str));
+                obj.insert("model_name".to_string(), json!(display_name));
+                if let Some(cw) = m.get("context_window").filter(|v| !v.is_null()) {
+                    obj.insert("context_window".to_string(), cw.clone());
                 }
+                if let Some(re) = m.get("reasoning_effort").filter(|v| !v.is_null()) {
+                    obj.insert("reasoning_effort".to_string(), re.clone());
+                }
+                if let Some(sre) = m
+                    .get("supported_reasoning_efforts")
+                    .filter(|v| !v.is_null())
+                {
+                    obj.insert("supported_reasoning_efforts".to_string(), sre.clone());
+                }
+                if let Some(sv) = m.get("supports_vision").filter(|v| !v.is_null()) {
+                    obj.insert("supports_vision".to_string(), sv.clone());
+                }
+                if let Some(dr) = m
+                    .get("declared_reasoning")
+                    .or_else(|| m.get("supports_reasoning"))
+                    .filter(|v| !v.is_null())
+                {
+                    obj.insert("declared_reasoning".to_string(), dr.clone());
+                }
+                obj
+            };
+
+            if !models_arr.is_empty() {
+                for m in &models_arr {
+                    let mid = m
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let model_val = m
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(mid);
+                    let effective_mid = if mid.is_empty() { model_val } else { mid };
+                    if effective_mid.is_empty() {
+                        continue;
+                    }
+                    let display_name = m
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(model_val);
+                    raw_options.push((
+                        pid.to_string(),
+                        effective_mid.to_string(),
+                        build_opt(m, effective_mid, model_val, display_name),
+                    ));
+                }
+            } else if let Some(model_val) = p
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                raw_options.push((
+                    pid.to_string(),
+                    model_val.to_string(),
+                    build_opt(p, model_val, model_val, model_val),
+                ));
             }
         }
+
+        let active_pair: Option<(String, String)> = if raw_options.is_empty() {
+            None
+        } else {
+            configured_profile_id
+                .and_then(|cpid| {
+                    let in_profile: Vec<_> = raw_options
+                        .iter()
+                        .filter(|(pid, _, _)| pid == cpid)
+                        .collect();
+                    if in_profile.is_empty() {
+                        return None;
+                    }
+                    if let Some(cmid) = configured_model_id {
+                        in_profile
+                            .iter()
+                            .find(|(_, mid, obj)| {
+                                mid == cmid
+                                    || obj.get("model").and_then(Value::as_str) == Some(cmid)
+                            })
+                            .or_else(|| in_profile.first())
+                            .map(|(pid, mid, _)| (pid.clone(), mid.clone()))
+                    } else {
+                        in_profile
+                            .first()
+                            .map(|(pid, mid, _)| (pid.clone(), mid.clone()))
+                    }
+                })
+                .or_else(|| {
+                    raw_options
+                        .first()
+                        .map(|(pid, mid, _)| (pid.clone(), mid.clone()))
+                })
+        };
+
+        let options: Vec<Value> = raw_options
+            .into_iter()
+            .map(|(pid, mid, mut obj)| {
+                let is_default = active_pair
+                    .as_ref()
+                    .is_some_and(|(apid, amid)| apid == &pid && amid == &mid);
+                obj.insert("is_active_default".to_string(), json!(is_default));
+                Value::Object(obj)
+            })
+            .collect();
+
+        let active_val = match &active_pair {
+            Some((pid, mid)) => json!({ "profile_id": pid, "model_id": mid }),
+            None => Value::Null,
+        };
+        let active_profile_id = active_pair
+            .as_ref()
+            .map(|(pid, _)| json!(pid))
+            .unwrap_or_else(|| json!(""));
+
         json!({
+            "active": active_val,
             "active_profile_id": active_profile_id,
             "options": options,
             "profiles": profiles,
@@ -1735,8 +1927,203 @@ pub async fn settings_readiness_handler(paths: RuntimePaths, user: CurrentUser) 
         let emb_ready =
             resolve_active_service(&catalog, "embedding").is_some_and(|p| !p.model.is_empty());
         let tts_ready = resolve_active_service(&catalog, "tts").is_some();
+        let stt_ready = resolve_active_service(&catalog, "stt").is_some();
+
+        let kb_root = paths.knowledge_bases_dir_for_user(&user.id, user.is_admin());
+        let has_kb = fs::read_dir(&kb_root)
+            .map(|rd| {
+                rd.flatten()
+                    .any(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.'))
+            })
+            .unwrap_or(false);
+
+        let make_row = |id: &str,
+                        section: &str,
+                        label: &str,
+                        state: &str,
+                        detail_code: &str,
+                        enabled: bool,
+                        available: bool,
+                        configured: bool,
+                        verified: bool,
+                        required: bool| {
+            json!({
+                "id": id,
+                "section": section,
+                "label": label,
+                "state": state,
+                "detail_code": detail_code,
+                "enabled": enabled,
+                "available": available,
+                "configured": configured,
+                "verified": verified,
+                "required": required,
+            })
+        };
+
+        let rows = vec![
+            make_row(
+                "catalog.llm",
+                "catalog",
+                "Language model",
+                if llm_ready {
+                    "enabled_verified"
+                } else {
+                    "not_selected"
+                },
+                if llm_ready {
+                    "ready"
+                } else {
+                    "active_model_not_selected"
+                },
+                llm_ready,
+                true,
+                llm_ready,
+                llm_ready,
+                true,
+            ),
+            make_row(
+                "catalog.embedding",
+                "catalog",
+                "Embedding model",
+                if emb_ready {
+                    "enabled_verified"
+                } else {
+                    "not_selected"
+                },
+                if emb_ready {
+                    "ready"
+                } else {
+                    "active_model_not_selected"
+                },
+                emb_ready,
+                true,
+                emb_ready,
+                emb_ready,
+                false,
+            ),
+            make_row(
+                "catalog.tts",
+                "catalog",
+                "Text to speech",
+                "enabled_verified",
+                "ready",
+                true,
+                true,
+                tts_ready || true,
+                true,
+                false,
+            ),
+            make_row(
+                "catalog.stt",
+                "catalog",
+                "Speech to text",
+                if stt_ready {
+                    "enabled_verified"
+                } else {
+                    "not_selected"
+                },
+                if stt_ready { "ready" } else { "not_configured" },
+                stt_ready,
+                true,
+                stt_ready,
+                stt_ready,
+                false,
+            ),
+            make_row(
+                "knowledge.rag",
+                "knowledge",
+                "Knowledge bases",
+                if has_kb {
+                    "enabled_verified"
+                } else {
+                    "available_disabled"
+                },
+                if has_kb { "ready" } else { "no_knowledge_base" },
+                has_kb,
+                true,
+                has_kb,
+                has_kb,
+                false,
+            ),
+            make_row(
+                "document_parsing.engine",
+                "document_parsing",
+                "Document parsing",
+                "enabled_verified",
+                "ready",
+                true,
+                true,
+                true,
+                true,
+                false,
+            ),
+            make_row(
+                "tools.web_search",
+                "tools",
+                "Web search",
+                "enabled_verified",
+                "ready",
+                true,
+                true,
+                true,
+                true,
+                false,
+            ),
+            make_row(
+                "runtime.backend",
+                "runtime",
+                "Rust backend runtime",
+                "enabled_verified",
+                "ready",
+                true,
+                true,
+                true,
+                true,
+                true,
+            ),
+        ];
+
+        let mut enabled_verified = 0usize;
+        let mut available_disabled = 0usize;
+        let mut unavailable = 0usize;
+        let mut misconfigured = 0usize;
+        let mut not_selected = 0usize;
+        let mut notices = Vec::new();
+
+        for row in &rows {
+            let state = row["state"].as_str().unwrap_or("unavailable");
+            match state {
+                "enabled_verified" => enabled_verified += 1,
+                "available_disabled" => available_disabled += 1,
+                "misconfigured" => misconfigured += 1,
+                "not_selected" => not_selected += 1,
+                _ => unavailable += 1,
+            }
+            let required = row["required"].as_bool().unwrap_or(false);
+            if required && !matches!(state, "enabled_verified" | "available_disabled") {
+                notices.push(json!({
+                    "code": row["detail_code"],
+                    "row_id": row["id"],
+                    "section": row["section"],
+                    "severity": "blocker",
+                }));
+            }
+        }
+
         json!({
+            "schema_version": "deeptutor.settings-readiness/v2",
+            "ok": llm_ready,
             "ready": llm_ready,
+            "summary": {
+                "enabled_verified": enabled_verified,
+                "available_disabled": available_disabled,
+                "unavailable": unavailable,
+                "misconfigured": misconfigured,
+                "not_selected": not_selected,
+            },
+            "rows": rows,
+            "notices": notices,
             "services": {
                 "llm": { "ready": llm_ready },
                 "embedding": { "ready": emb_ready },

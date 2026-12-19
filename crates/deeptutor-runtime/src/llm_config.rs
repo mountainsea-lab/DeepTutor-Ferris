@@ -205,7 +205,6 @@ fn check_native_admission_inner(
         || !payload.history_references.is_empty()
         || !payload.partner_group_references.is_empty()
         || !payload.question_notebook_references.is_empty()
-        || !payload.memory_references.is_empty()
     {
         return AdmissionDecision::FallbackPython("references_require_python_context");
     }
@@ -225,18 +224,13 @@ fn check_native_admission_inner(
             .create_target
             .as_deref()
             .is_some_and(|s| !s.is_empty())
-        || payload.persona.as_deref().is_some_and(|s| !s.is_empty())
         || payload.workspace_mode.as_deref().is_some_and(|s| {
             !s.is_empty()
                 && s != "chat"
+                && s != "home"
                 && !(mastery_allowed && (s == "mastery" || s == "mastery_path"))
                 && !(reading_allowed && (s == "reading" || s == "immersive_reading"))
         })
-        || (payload
-            .workspace_id
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-            && !reading_allowed)
     {
         return AdmissionDecision::FallbackPython("specialized_surface_context");
     }

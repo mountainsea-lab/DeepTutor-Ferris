@@ -1723,11 +1723,13 @@ pub fn router() -> Router<AppState> {
             post(route_mn4_heartbeat).fallback(proxy_unported_method),
         )
         // Phase 3.3 – 3.5 Native Knowledge Base Config, CRUD, Upload & Multi-Engine Search (16 routes)
+        // Allow up to 256 MiB multipart uploads (matching `max_file_size_mb: 200` for textbook PDFs).
         .route(
             "/api/knowledge-bases",
             get(route_kb_list)
                 .post(route_kb_create)
-                .fallback(proxy_unported_method),
+                .fallback(proxy_unported_method)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
         )
         .route(
             "/api/knowledge-bases/health",
@@ -1778,7 +1780,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/knowledge-bases/{kb_name}/upload",
-            post(route_kb_upload_files).fallback(proxy_unported_method),
+            post(route_kb_upload_files)
+                .fallback(proxy_unported_method)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
         )
         .route(
             "/api/knowledge-bases/{kb_name}/search",

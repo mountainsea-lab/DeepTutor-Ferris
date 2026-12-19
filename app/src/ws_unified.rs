@@ -113,7 +113,7 @@ fn hex_val(b: u8) -> Option<u8> {
 pub async fn route_unified_ws(State(state): State<AppState>, req: Request) -> Response {
     if unit_killed_to_original("UNIFIED_WS")
         || state.core.auth.pocketbase_enabled()
-        || has_workspace_scope(req.headers(), req.uri())
+        || (!state.original.is_standalone() && has_workspace_scope(req.headers(), req.uri()))
         || !ws_proxy::is_websocket_upgrade(req.headers())
     {
         return original::proxy(State(state.original), req).await;
@@ -153,6 +153,39 @@ pub async fn route_unified_ws(State(state): State<AppState>, req: Request) -> Re
         .on_upgrade(move |socket| async move {
             handle_unified_ws_session(socket, state, user, target, client_headers).await;
         })
+}
+
+fn standalone_rejection_message(reason: &str) -> String {
+    match reason {
+        "no_active_llm_profile" | "incomplete_llm_profile" => {
+            "No active LLM model is configured. Please configure a language model in Settings."
+                .to_string()
+        }
+        "unsupported_llm_wire_protocol" => {
+            "The configured LLM API format is not supported by the native Rust runtime.".to_string()
+        }
+        "knowledge_base_rag_attached" => {
+            "One or more attached knowledge bases are not indexed for native retrieval yet."
+                .to_string()
+        }
+        "attachments_require_extractor" => {
+            "One or more attachments require an unsupported document extractor.".to_string()
+        }
+        "references_require_python_context" => {
+            "Selected notebook/history/question references are not supported in standalone Rust chat yet."
+                .to_string()
+        }
+        "unported_tool_requested" => {
+            "One or more requested tools are not available in standalone Rust mode.".to_string()
+        }
+        "manim_requires_external_boundary_b01" => {
+            "Manim rendering requires configuring an external Manim runtime.".to_string()
+        }
+        "audio_overview_missing_kb" => {
+            "Audio Overview requires at least one attached knowledge base.".to_string()
+        }
+        other => format!("Request is not supported in standalone Rust mode ({other})."),
+    }
 }
 
 async fn send_json<T: Serialize>(out_tx: &mpsc::Sender<AxumMessage>, payload: &T) {
@@ -389,6 +422,24 @@ async fn handle_unified_ws_session(
                                 }
                             }
                             AdmissionDecision::FallbackPython(reason) => {
+                                if state.original.is_standalone() {
+                                    tracing::warn!(
+                                        reason,
+                                        "Rejecting start_turn in standalone Rust mode"
+                                    );
+                                    send_json(
+                                        &out_tx,
+                                        &ProtocolErrorEvent::new(
+                                            "start_turn_rejected",
+                                            standalone_rejection_message(reason),
+                                            false,
+                                            payload.session_id.unwrap_or_default(),
+                                            "",
+                                        ),
+                                    )
+                                    .await;
+                                    continue;
+                                }
                                 tracing::debug!(
                                     reason,
                                     "Relaying start_turn command to Python upstream /ws"
@@ -406,7 +457,7 @@ async fn handle_unified_ws_session(
                                     send_json(
                                         &out_tx,
                                         &ProtocolErrorEvent::new(
-                                            "upstream_unavailable",
+                                            "start_turn_rejected",
                                             err,
                                             true,
                                             payload.session_id.unwrap_or_default(),
@@ -513,6 +564,18 @@ async fn handle_unified_ws_session(
                                 tid,
                                 after_seq,
                                 &out_tx,
+                            )
+                            .await;
+                        } else if state.original.is_standalone() {
+                            send_json(
+                                &out_tx,
+                                &ProtocolErrorEvent::new(
+                                    "subscription_failed",
+                                    format!("No active turn for session: {sid}"),
+                                    false,
+                                    sid,
+                                    "",
+                                ),
                             )
                             .await;
                         } else if let Err(err) = ensure_and_forward_upstream(
@@ -846,6 +909,20 @@ async fn handle_unified_ws_session(
                                 .await;
                             }
                             Ok(RegenerateOutcome::FallbackPython) => {
+                                if state.original.is_standalone() {
+                                    send_json(
+                                        &out_tx,
+                                        &ProtocolErrorEvent::new(
+                                            "regenerate_rejected",
+                                            "Cannot regenerate turn: active LLM model or context is not supported in standalone Rust mode.",
+                                            false,
+                                            sid,
+                                            "",
+                                        ),
+                                    )
+                                    .await;
+                                    continue;
+                                }
                                 if let Err(err) = ensure_and_forward_upstream(
                                     &mut upstream,
                                     &state.original,

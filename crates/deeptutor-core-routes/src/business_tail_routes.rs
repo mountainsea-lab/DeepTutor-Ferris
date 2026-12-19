@@ -397,6 +397,7 @@ pub async fn sessions_submission_replacement_handler(
         "session_id": session_id,
         "submission_id": submission_id,
         "turn": {
+            "id": turn_id,
             "turn_id": turn_id,
             "session_id": session_id,
             "capability": capability,
@@ -681,43 +682,166 @@ pub async fn mastery_import_from_book_handler(
 
 // ── 3. Subagents Tail (3 ops) ────────────────────────────────────────────
 
+fn make_model_option(
+    slug: &str,
+    display_name: &str,
+    default_effort: &str,
+    efforts: &[&str],
+) -> Value {
+    json!({
+        "slug": slug,
+        "display_name": display_name,
+        "default_effort": default_effort,
+        "efforts": efforts,
+    })
+}
+
 fn backend_options_catalog(kind: &str) -> Option<Value> {
+    let synced_at = now_utc_iso();
     match kind {
         "claude_code" => Some(json!({
             "kind": "claude_code",
+            "display_name": "Claude Code",
             "label": "Claude Code",
-            "models": ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+            "version": "",
+            "default_model": "claude-sonnet-4-5",
+            "models": [
+                make_model_option("claude-sonnet-4-5", "Claude Sonnet 4.5", "medium", &["low", "medium", "high"]),
+                make_model_option("claude-opus-4-1", "Claude Opus 4.1", "high", &["low", "medium", "high"]),
+                make_model_option("claude-haiku-4-5", "Claude Haiku 4.5", "low", &["low", "medium", "high"]),
+            ],
+            "efforts": ["low", "medium", "high"],
             "reasoning_efforts": ["low", "medium", "high"],
-            "synced_at": now_utc_iso(),
+            "allow_custom_model": true,
+            "synced_at": synced_at,
+            "catalog_source": "builtin",
+            "detail": "",
         })),
         "codex" => Some(json!({
             "kind": "codex",
+            "display_name": "OpenAI Codex CLI",
             "label": "OpenAI Codex CLI",
-            "models": ["gpt-5.3-codex", "gpt-5.2-codex", "o4-mini"],
+            "version": "",
+            "default_model": "gpt-5.3-codex",
+            "models": [
+                make_model_option("gpt-5.3-codex", "GPT-5.3 Codex", "medium", &["low", "medium", "high", "xhigh"]),
+                make_model_option("gpt-5.2-codex", "GPT-5.2 Codex", "medium", &["low", "medium", "high", "xhigh"]),
+                make_model_option("o4-mini", "o4-mini", "medium", &["low", "medium", "high"]),
+            ],
+            "efforts": ["low", "medium", "high", "xhigh"],
             "reasoning_efforts": ["low", "medium", "high", "xhigh"],
-            "synced_at": now_utc_iso(),
+            "allow_custom_model": true,
+            "synced_at": synced_at,
+            "catalog_source": "builtin",
+            "detail": "",
+        })),
+        "antigravity" => Some(json!({
+            "kind": "antigravity",
+            "display_name": "Antigravity CLI",
+            "label": "Antigravity CLI",
+            "version": "",
+            "default_model": "gemini-2.5-pro",
+            "models": [
+                make_model_option("gemini-2.5-pro", "Gemini 2.5 Pro", "high", &["low", "medium", "high", "xhigh", "max"]),
+                make_model_option("gemini-2.5-flash", "Gemini 2.5 Flash", "medium", &["low", "medium", "high"]),
+            ],
+            "efforts": ["low", "medium", "high", "xhigh", "max"],
+            "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+            "allow_custom_model": true,
+            "synced_at": synced_at,
+            "catalog_source": "builtin",
+            "detail": "",
         })),
         "gemini" => Some(json!({
             "kind": "gemini",
+            "display_name": "Gemini CLI",
             "label": "Gemini CLI",
-            "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+            "version": "",
+            "default_model": "gemini-2.5-pro",
+            "models": [
+                make_model_option("gemini-2.5-pro", "Gemini 2.5 Pro", "medium", &["low", "medium", "high"]),
+                make_model_option("gemini-2.5-flash", "Gemini 2.5 Flash", "low", &["low", "medium", "high"]),
+            ],
+            "efforts": ["low", "medium", "high"],
             "reasoning_efforts": ["low", "medium", "high"],
-            "synced_at": now_utc_iso(),
+            "allow_custom_model": true,
+            "synced_at": synced_at,
+            "catalog_source": "builtin",
+            "detail": "",
+        })),
+        "kimi" => Some(json!({
+            "kind": "kimi",
+            "display_name": "Kimi CLI",
+            "label": "Kimi CLI",
+            "version": "",
+            "default_model": "kimi-k2",
+            "models": [
+                make_model_option("kimi-k2", "Kimi K2", "", &[]),
+            ],
+            "efforts": [],
+            "reasoning_efforts": [],
+            "allow_custom_model": true,
+            "synced_at": synced_at,
+            "catalog_source": "builtin",
+            "detail": "",
         })),
         "opencode" => Some(json!({
             "kind": "opencode",
+            "display_name": "OpenCode CLI",
             "label": "OpenCode CLI",
-            "models": ["default"],
-            "reasoning_efforts": ["medium"],
-            "synced_at": now_utc_iso(),
+            "version": "",
+            "default_model": "default",
+            "models": [
+                make_model_option("default", "Default", "medium", &["low", "medium", "high"]),
+            ],
+            "efforts": ["low", "medium", "high"],
+            "reasoning_efforts": ["low", "medium", "high"],
+            "allow_custom_model": true,
+            "synced_at": synced_at,
+            "catalog_source": "builtin",
+            "detail": "",
         })),
         "grok" => Some(json!({
             "kind": "grok",
+            "display_name": "Grok CLI",
             "label": "Grok CLI",
-            "models": ["grok-4", "grok-3-mini"],
+            "version": "",
+            "default_model": "grok-4",
+            "models": [
+                make_model_option("grok-4", "Grok 4", "medium", &["low", "medium", "high"]),
+                make_model_option("grok-3-mini", "Grok 3 Mini", "low", &["low", "medium", "high"]),
+            ],
+            "efforts": ["low", "medium", "high"],
             "reasoning_efforts": ["low", "medium", "high"],
-            "synced_at": now_utc_iso(),
+            "allow_custom_model": true,
+            "synced_at": synced_at,
+            "catalog_source": "builtin",
+            "detail": "",
         })),
+        "mimo" | "hermes" | "openclaw" | "deepseek_harness" => {
+            let display = match kind {
+                "mimo" => "MiMo CLI",
+                "hermes" => "Hermes CLI",
+                "openclaw" => "OpenClaw CLI",
+                _ => "DeepSeek Harness",
+            };
+            Some(json!({
+                "kind": kind,
+                "display_name": display,
+                "label": display,
+                "version": "",
+                "default_model": "default",
+                "models": [
+                    make_model_option("default", "Default", "medium", &["low", "medium", "high"]),
+                ],
+                "efforts": ["low", "medium", "high"],
+                "reasoning_efforts": ["low", "medium", "high"],
+                "allow_custom_model": true,
+                "synced_at": synced_at,
+                "catalog_source": "builtin",
+                "detail": "",
+            }))
+        }
         _ => None,
     }
 }
@@ -725,14 +849,32 @@ fn backend_options_catalog(kind: &str) -> Option<Value> {
 /// `GET /api/subagents/backends/options`
 pub async fn subagents_backend_options_handler() -> Response {
     let detected = detect_all().await;
-    let available_map: HashMap<String, bool> = detected
+    let detected_map: HashMap<String, (bool, String, String)> = detected
         .into_iter()
-        .map(|d| (d.kind, d.available))
+        .map(|d| (d.kind, (d.available, d.version, d.detail)))
         .collect();
     let mut backends = Vec::new();
-    for kind in ["claude_code", "codex", "gemini", "opencode", "grok"] {
+    for kind in [
+        "claude_code",
+        "codex",
+        "antigravity",
+        "gemini",
+        "kimi",
+        "opencode",
+        "mimo",
+        "hermes",
+        "openclaw",
+        "deepseek_harness",
+        "grok",
+    ] {
         if let Some(mut item) = backend_options_catalog(kind) {
-            item["available"] = json!(available_map.get(kind).copied().unwrap_or(false));
+            if let Some((avail, ver, det)) = detected_map.get(kind) {
+                item["available"] = json!(*avail);
+                item["version"] = json!(ver);
+                item["detail"] = json!(det);
+            } else {
+                item["available"] = json!(false);
+            }
             backends.push(item);
         }
     }

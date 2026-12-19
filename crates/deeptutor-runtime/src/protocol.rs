@@ -132,6 +132,21 @@ impl StreamEventType {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StartTurnPayload {
     pub content: String,
@@ -143,33 +158,33 @@ pub struct StartTurnPayload {
     pub session_id: Option<String>,
     #[serde(default)]
     pub tools: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub knowledge_bases: Vec<String>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
     pub reply_language_override: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub config: Map<String, Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub notebook_references: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub history_references: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub partner_group_references: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub question_notebook_references: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub book_references: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reading_references: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub memory_references: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub attachments: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub skills: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mcp: Vec<String>,
     #[serde(default)]
     pub persona: Option<String>,
@@ -191,9 +206,9 @@ pub struct StartTurnPayload {
     pub timed_media_id: Option<String>,
     #[serde(default)]
     pub parent_message_id: Option<Value>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub persist_user_message: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub regenerate: bool,
 }
 
@@ -475,7 +490,8 @@ pub fn parse_client_command(raw: &str) -> Result<(ClientCommand, Value), Box<Pro
             "",
         )));
     }
-    let cmd: ClientCommand = serde_json::from_value(decoded.clone()).map_err(|_| {
+    let cmd: ClientCommand = serde_json::from_value(decoded.clone()).map_err(|err| {
+        tracing::warn!(error = %err, "Failed to parse WebSocket ClientCommand");
         Box::new(ProtocolErrorEvent::new(
             "invalid_command",
             "Command does not match the turn protocol.",

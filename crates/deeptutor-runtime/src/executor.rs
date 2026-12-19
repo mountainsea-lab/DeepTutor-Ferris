@@ -100,7 +100,9 @@ pub struct TurnCoordinator {
 impl TurnCoordinator {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .user_agent("DeepTutor/1.0")
             .build()
             .expect("HTTP client for LLM streaming");
         Self {
@@ -241,6 +243,16 @@ impl TurnCoordinator {
             }
         }
         let memory_snippet = load_memory_prompt_snippet(&paths, &user_id, is_admin);
+        let persona_name = payload
+            .persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let persona_snippet = persona_name
+            .as_deref()
+            .map(|name| load_persona_prompt_snippet(&paths, &user_id, is_admin, name))
+            .unwrap_or_default();
         if !memory_snippet.is_empty()
             && matches!(capability.as_str(), "chat" | "deep_solve" | "mastery_path")
         {
@@ -440,6 +452,12 @@ impl TurnCoordinator {
                     _ => DEFAULT_SYSTEM_PROMPT,
                 };
                 let mut full_sys = base_sys.to_string();
+                if !persona_snippet.is_empty() {
+                    let pname = persona_name.as_deref().unwrap_or("custom");
+                    full_sys.push_str(&format!(
+                        "\n\n<persona name=\"{pname}\">\n{persona_snippet}\n</persona>"
+                    ));
+                }
                 if !mastery_snippet.is_empty() {
                     full_sys.push_str(&format!(
                         "\n\n<mastery_context>\n{mastery_snippet}\n</mastery_context>"
@@ -1523,7 +1541,14 @@ async fn run_agentic_turn_task(mut args: TurnTaskArgs) -> Option<StreamEvent> {
             let tid_fin = turn_id.clone();
             let err_db = err_msg.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = store_fin.finish_turn(&tid_fin, "failed", &err_db, None);
+                let _ = store_fin.finish_turn_with_failure(
+                    &tid_fin,
+                    "failed",
+                    &err_db,
+                    None,
+                    TurnFailureCode::ProviderError.as_str(),
+                    true,
+                );
             })
             .await;
 
@@ -1580,6 +1605,44 @@ async fn load_turn_events_after(
     })
     .await
     .unwrap_or_default()
+}
+
+fn load_persona_prompt_snippet(
+    paths: &RuntimePaths,
+    user_id: &str,
+    is_admin: bool,
+    persona_name: &str,
+) -> String {
+    let clean = persona_name.trim();
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
+        return String::new();
+    }
+    let own_file = paths
+        .personas_dir_for_user(user_id, is_admin)
+        .join(clean)
+        .join("PERSONA.md");
+    let admin_file = paths
+        .personas_dir_for_user("local-admin", true)
+        .join(clean)
+        .join("PERSONA.md");
+    let raw = std::fs::read_to_string(&own_file)
+        .or_else(|_| std::fs::read_to_string(&admin_file))
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Strip optional YAML frontmatter (`---\n...\n---`).
+    let body = if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = rest.find("\n---") {
+            rest[end_idx + 4..].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    body.chars().take(6000).collect()
 }
 
 fn auto_title(content: &str) -> String {

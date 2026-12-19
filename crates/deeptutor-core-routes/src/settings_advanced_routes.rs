@@ -874,11 +874,37 @@ pub async fn settings_apply_provider_handler(
                 {
                     upsert_by_id(profiles, payload.profile.clone());
                 }
-                if payload.activate && !profile_id.is_empty() {
+                let cur_active_profile = svc_obj
+                    .get("active_profile_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let should_activate = payload.activate || cur_active_profile.is_empty();
+                if should_activate && !profile_id.is_empty() {
                     svc_obj.insert("active_profile_id".to_string(), json!(profile_id));
                 }
                 if let Some(mid) = &payload.active_model_id {
                     svc_obj.insert("active_model_id".to_string(), json!(mid));
+                } else if should_activate {
+                    let cur_active_model = svc_obj
+                        .get("active_model_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if cur_active_model.is_empty()
+                        && let Some(first_mid) = payload
+                            .profile
+                            .get("models")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|m| m.get("id").or_else(|| m.get("model")))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        svc_obj.insert("active_model_id".to_string(), json!(first_mid));
+                    }
                 }
             }
         }
@@ -1609,11 +1635,92 @@ struct ConfigTestRun {
     events: Vec<Value>,
     cancelled: bool,
     done: bool,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 fn test_runs_store() -> &'static Arc<Mutex<HashMap<String, ConfigTestRun>>> {
     static RUNS: OnceLock<Arc<Mutex<HashMap<String, ConfigTestRun>>>> = OnceLock::new();
     RUNS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
+fn push_test_event(
+    store: &Arc<Mutex<HashMap<String, ConfigTestRun>>>,
+    run_id: &str,
+    event: Value,
+    mark_done: bool,
+) {
+    let notify = {
+        let mut map = store.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(run) = map.get_mut(run_id) else {
+            return;
+        };
+        if run.cancelled {
+            return;
+        }
+        run.events.push(event);
+        if mark_done {
+            run.done = true;
+        }
+        Arc::clone(&run.notify)
+    };
+    notify.notify_waiters();
+}
+
+fn format_reqwest_err_chain(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
+fn extract_stream_or_json_snippet(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // 1. Direct JSON response (non-streaming OpenAI / Ollama / Anthropic)
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(s) = val
+            .pointer("/choices/0/message/content")
+            .or_else(|| val.pointer("/choices/0/text"))
+            .or_else(|| val.pointer("/message/content"))
+            .or_else(|| val.pointer("/content/0/text"))
+            .and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        return s.trim().chars().take(240).collect();
+    }
+    // 2. SSE streaming chunks (`data: {...}`)
+    let mut acc = String::new();
+    for line in trimmed.lines() {
+        let Some(payload) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = payload.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(data)
+            && let Some(piece) = val
+                .pointer("/choices/0/delta/content")
+                .or_else(|| val.pointer("/choices/0/delta/reasoning_content"))
+                .or_else(|| val.pointer("/choices/0/message/content"))
+                .or_else(|| val.pointer("/delta/text"))
+                .and_then(Value::as_str)
+        {
+            acc.push_str(piece);
+            if acc.chars().count() >= 200 {
+                break;
+            }
+        }
+    }
+    acc.trim().chars().take(240).collect()
 }
 
 /// `POST /api/settings/tests/{service}/start`
@@ -1658,6 +1765,7 @@ pub async fn settings_start_test_handler(
                 })],
                 cancelled: false,
                 done: false,
+                notify: Arc::new(tokio::sync::Notify::new()),
             },
         );
     }
@@ -1668,6 +1776,11 @@ pub async fn settings_start_test_handler(
         let started = Instant::now();
         let active_pid = catalog
             .pointer(&format!("/services/{bg_service}/active_profile_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let active_mid = catalog
+            .pointer(&format!("/services/{bg_service}/active_model_id"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
@@ -1682,20 +1795,32 @@ pub async fn settings_start_test_handler(
             .cloned();
 
         let (ok, message) = if let Some(prof) = profile {
-            let conn_id = prof
-                .pointer("/provider_ref/connection_id")
+            let selected_model = prof.get("models").and_then(Value::as_array).and_then(|ms| {
+                ms.iter()
+                    .find(|m| {
+                        !active_mid.is_empty()
+                            && (m.get("id").and_then(Value::as_str) == Some(active_mid.as_str())
+                                || m.get("model").and_then(Value::as_str)
+                                    == Some(active_mid.as_str()))
+                    })
+                    .or_else(|| ms.first())
+            });
+            let model_name = selected_model
+                .and_then(|m| m.get("model").and_then(Value::as_str))
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let conn_id = selected_model
+                .and_then(|m| m.pointer("/provider_ref/connection_id"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    prof.get("connection_id")
+                    prof.pointer("/provider_ref/connection_id")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                 })
                 .or_else(|| {
-                    prof.get("models")
-                        .and_then(Value::as_array)
-                        .and_then(|ms| ms.first())
-                        .and_then(|m| m.pointer("/provider_ref/connection_id"))
+                    prof.get("connection_id")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                 });
@@ -1714,13 +1839,19 @@ pub async fn settings_start_test_handler(
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| conn.and_then(|c| c.get("base_url")).and_then(Value::as_str))
                 .unwrap_or("")
+                .trim()
                 .trim_end_matches('/');
             let api_key = prof
                 .get("api_key")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| conn.and_then(|c| c.get("api_key")).and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty() && *s != CATALOG_SECRET_MASK)
+                .or_else(|| {
+                    conn.and_then(|c| c.get("api_key"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty() && *s != CATALOG_SECRET_MASK)
+                })
                 .unwrap_or("");
+
             if base_url.is_empty() {
                 (
                     true,
@@ -1728,24 +1859,204 @@ pub async fn settings_start_test_handler(
                 )
             } else {
                 let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(8))
+                    .connect_timeout(Duration::from_secs(20))
+                    .timeout(Duration::from_secs(30))
+                    .user_agent("DeepTutor/1.0")
                     .build()
                     .unwrap_or_default();
-                let url = format!("{base_url}/models");
-                let mut req = client.get(&url);
-                if !api_key.is_empty() && api_key != CATALOG_SECRET_MASK {
-                    req = req.bearer_auth(api_key);
-                }
-                match req.send().await {
-                    Ok(resp) if resp.status().is_success() => (
-                        true,
-                        format!("{bg_service} endpoint reachable ({}).", resp.status()),
-                    ),
-                    Ok(resp) => (
+
+                if matches!(bg_service.as_str(), "llm" | "task") && !model_name.is_empty() {
+                    push_test_event(
+                        &store,
+                        &bg_run_id,
+                        json!({
+                            "type": "progress",
+                            "service": bg_service,
+                            "message": format!("Testing model '{model_name}' via {base_url}..."),
+                            "timestamp": now_unix_secs(),
+                        }),
                         false,
-                        format!("{bg_service} returned HTTP {}.", resp.status().as_u16()),
-                    ),
-                    Err(err) => (false, format!("{bg_service} connection error: {err}")),
+                    );
+                    let chat_url = if base_url.ends_with("/chat/completions") {
+                        base_url.to_string()
+                    } else {
+                        format!("{base_url}/chat/completions")
+                    };
+                    let mut req = client
+                        .post(&chat_url)
+                        .header("Accept", "text/event-stream, application/json")
+                        .json(&json!({
+                            "model": model_name,
+                            "messages": [{ "role": "user", "content": "Reply with OK." }],
+                            "max_tokens": 16,
+                            "stream": true,
+                        }));
+                    if !api_key.is_empty() {
+                        req = req.bearer_auth(api_key);
+                    }
+                    match req.send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let body_text = resp.text().await.unwrap_or_default();
+                            let snippet = extract_stream_or_json_snippet(&body_text);
+                            if !snippet.is_empty() {
+                                push_test_event(
+                                    &store,
+                                    &bg_run_id,
+                                    json!({
+                                        "type": "response",
+                                        "service": bg_service,
+                                        "snippet": snippet,
+                                        "message": format!("Received reply from '{model_name}'."),
+                                        "timestamp": now_unix_secs(),
+                                    }),
+                                    false,
+                                );
+                            }
+                            let elapsed = started.elapsed().as_millis() as u64;
+                            (
+                                true,
+                                format!("Model '{model_name}' responded cleanly ({elapsed} ms)."),
+                            )
+                        }
+                        Ok(resp) if matches!(resp.status().as_u16(), 404 | 405) => {
+                            // Some custom/mock providers only expose `/models`; fall back cleanly.
+                            let models_url = format!("{base_url}/models");
+                            let mut mreq = client.get(&models_url);
+                            if !api_key.is_empty() {
+                                mreq = mreq.bearer_auth(api_key);
+                            }
+                            match mreq.send().await {
+                                Ok(mr) if mr.status().is_success() => (
+                                    true,
+                                    format!("{bg_service} endpoint reachable ({}).", mr.status()),
+                                ),
+                                Ok(mr) => (
+                                    false,
+                                    format!("{bg_service} returned HTTP {}.", mr.status().as_u16()),
+                                ),
+                                Err(err) => (
+                                    false,
+                                    format!(
+                                        "{bg_service} connection error: {}",
+                                        format_reqwest_err_chain(&err)
+                                    ),
+                                ),
+                            }
+                        }
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let err_body = resp.text().await.unwrap_or_default();
+                            let compact: String = err_body.trim().chars().take(300).collect();
+                            (
+                                false,
+                                if compact.is_empty() {
+                                    format!("Model '{model_name}' returned HTTP {status}.")
+                                } else {
+                                    format!(
+                                        "Model '{model_name}' returned HTTP {status}: {compact}"
+                                    )
+                                },
+                            )
+                        }
+                        Err(err) => (
+                            false,
+                            format!(
+                                "{bg_service} connection error: {}",
+                                format_reqwest_err_chain(&err)
+                            ),
+                        ),
+                    }
+                } else if bg_service == "embedding" && !model_name.is_empty() {
+                    let emb_url = if base_url.ends_with("/embeddings") {
+                        base_url.to_string()
+                    } else {
+                        format!("{base_url}/embeddings")
+                    };
+                    let mut req = client.post(&emb_url).json(&json!({
+                        "model": model_name,
+                        "input": ["DeepTutor embedding probe"],
+                    }));
+                    if !api_key.is_empty() {
+                        req = req.bearer_auth(api_key);
+                    }
+                    match req.send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let body_text = resp.text().await.unwrap_or_default();
+                            if let Ok(val) = serde_json::from_str::<Value>(&body_text)
+                                && let Some(dim) = val
+                                    .pointer("/data/0/embedding")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::len)
+                                && dim > 0
+                            {
+                                push_test_event(
+                                    &store,
+                                    &bg_run_id,
+                                    json!({
+                                        "type": "capabilities",
+                                        "service": bg_service,
+                                        "detected_dim": dim,
+                                        "supported_dimensions": [dim],
+                                        "message": format!("Detected embedding dimension: {dim}"),
+                                        "timestamp": now_unix_secs(),
+                                    }),
+                                    false,
+                                );
+                            }
+                            let elapsed = started.elapsed().as_millis() as u64;
+                            (
+                                true,
+                                format!("Embedding model '{model_name}' responded ({elapsed} ms)."),
+                            )
+                        }
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let compact: String = resp
+                                .text()
+                                .await
+                                .unwrap_or_default()
+                                .trim()
+                                .chars()
+                                .take(300)
+                                .collect();
+                            (
+                                false,
+                                format!(
+                                    "Embedding model '{model_name}' returned HTTP {status}: {compact}"
+                                ),
+                            )
+                        }
+                        Err(err) => (
+                            false,
+                            format!(
+                                "embedding connection error: {}",
+                                format_reqwest_err_chain(&err)
+                            ),
+                        ),
+                    }
+                } else {
+                    let url = format!("{base_url}/models");
+                    let mut req = client.get(&url);
+                    if !api_key.is_empty() {
+                        req = req.bearer_auth(api_key);
+                    }
+                    match req.send().await {
+                        Ok(resp) if resp.status().is_success() => (
+                            true,
+                            format!("{bg_service} endpoint reachable ({}).", resp.status()),
+                        ),
+                        Ok(resp) => (
+                            false,
+                            format!("{bg_service} returned HTTP {}.", resp.status().as_u16()),
+                        ),
+                        Err(err) => (
+                            false,
+                            format!(
+                                "{bg_service} connection error: {}",
+                                format_reqwest_err_chain(&err)
+                            ),
+                        ),
+                    }
                 }
             }
         } else {
@@ -1755,26 +2066,29 @@ pub async fn settings_start_test_handler(
             )
         };
 
-        let mut map = store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(run) = map.get_mut(&bg_run_id)
-            && !run.cancelled
-        {
-            run.events.push(json!({
+        push_test_event(
+            &store,
+            &bg_run_id,
+            json!({
                 "type": if ok { "completed" } else { "failed" },
                 "service": bg_service,
                 "ok": ok,
                 "message": message,
                 "latency_ms": started.elapsed().as_millis() as u64,
                 "timestamp": now_unix_secs(),
-            }));
-            run.done = true;
-        }
+            }),
+            true,
+        );
     });
 
     Json(json!({ "run_id": run_id })).into_response()
 }
 
-/// `GET /api/settings/tests/{service}/{run_id}/events` -> SSE
+/// `GET /api/settings/tests/{service}/{run_id}/events` -> Live SSE stream
+///
+/// Streams `[started]` immediately and stays open until the background probe pushes its
+/// terminal `completed` / `failed` event (or is cancelled / times out after 45 seconds),
+/// preventing premature `EventSource` disconnects on real-world (>1s) LLM probes.
 pub async fn settings_stream_test_events_handler(
     user: CurrentUser,
     service: String,
@@ -1784,39 +2098,75 @@ pub async fn settings_stream_test_events_handler(
         return resp;
     }
     let store = test_runs_store().clone();
-    let exists = {
-        let map = store.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&run_id).is_some_and(|r| r.service == service)
-    };
-    if !exists {
-        return err_resp(StatusCode::NOT_FOUND, "Unknown test run");
-    }
-
-    // Wait briefly so fast probes complete into the initial SSE flush cleanly.
-    for _ in 0..20 {
-        let done = {
-            let map = store.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&run_id).is_none_or(|r| r.done || r.cancelled)
-        };
-        if done {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    let snapshot = {
+    let notify = {
         let map = store.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&run_id)
-            .map(|r| r.events.clone())
-            .unwrap_or_default()
+            .filter(|r| r.service == service)
+            .map(|r| Arc::clone(&r.notify))
+    };
+    let Some(notify) = notify else {
+        return err_resp(StatusCode::NOT_FOUND, "Unknown test run");
     };
 
-    let events: Vec<Result<SseEvent, Infallible>> = snapshot
-        .into_iter()
-        .map(|ev| Ok(SseEvent::default().data(serde_json::to_string(&ev).unwrap_or_default())))
-        .collect();
-    Sse::new(stream::iter(events))
-        .keep_alive(KeepAlive::default())
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let event_stream = stream::unfold(
+        (store, run_id, notify, 0usize, false, deadline),
+        |(store, run_id, notify, mut cursor, finished, deadline)| async move {
+            if finished {
+                return None;
+            }
+            loop {
+                let (next_ev, is_done) = {
+                    let map = store.lock().unwrap_or_else(|e| e.into_inner());
+                    match map.get(&run_id) {
+                        Some(run) => {
+                            let ev = run.events.get(cursor).cloned();
+                            let done = run.done || run.cancelled;
+                            (ev, done)
+                        }
+                        None => (None, true),
+                    }
+                };
+
+                if let Some(ev) = next_ev {
+                    cursor += 1;
+                    let sse =
+                        SseEvent::default().data(serde_json::to_string(&ev).unwrap_or_default());
+                    return Some((
+                        Ok::<SseEvent, Infallible>(sse),
+                        (store, run_id, notify, cursor, false, deadline),
+                    ));
+                }
+
+                if is_done {
+                    return None;
+                }
+
+                let now = Instant::now();
+                if now >= deadline {
+                    let timeout_ev = json!({
+                        "type": "failed",
+                        "service": "",
+                        "ok": false,
+                        "message": "Diagnostics stream timed out waiting for model response.",
+                        "timestamp": now_unix_secs(),
+                    });
+                    let sse = SseEvent::default()
+                        .data(serde_json::to_string(&timeout_ev).unwrap_or_default());
+                    return Some((
+                        Ok::<SseEvent, Infallible>(sse),
+                        (store, run_id, notify, cursor, true, deadline),
+                    ));
+                }
+
+                let wait_for = (deadline - now).min(Duration::from_millis(500));
+                let _ = tokio::time::timeout(wait_for, notify.notified()).await;
+            }
+        },
+    );
+
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
         .into_response()
 }
 
@@ -1829,19 +2179,23 @@ pub async fn settings_cancel_test_handler(
     if let Err(resp) = require_admin(&user) {
         return resp;
     }
-    let mut map = test_runs_store().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(run) = map.get_mut(&run_id).filter(|r| r.service == service) else {
-        return err_resp(StatusCode::NOT_FOUND, "Unknown test run");
+    let notify = {
+        let mut map = test_runs_store().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(run) = map.get_mut(&run_id).filter(|r| r.service == service) else {
+            return err_resp(StatusCode::NOT_FOUND, "Unknown test run");
+        };
+        run.cancelled = true;
+        run.done = true;
+        run.events.push(json!({
+            "type": "failed",
+            "service": service,
+            "ok": false,
+            "message": "Cancelled by user",
+            "timestamp": now_unix_secs(),
+        }));
+        Arc::clone(&run.notify)
     };
-    run.cancelled = true;
-    run.done = true;
-    run.events.push(json!({
-        "type": "failed",
-        "service": service,
-        "ok": false,
-        "message": "Cancelled by user",
-        "timestamp": now_unix_secs(),
-    }));
+    notify.notify_waiters();
     Json(json!({ "message": "Cancelled" })).into_response()
 }
 
@@ -2249,21 +2603,33 @@ fn load_mineru_raw(paths: &RuntimePaths) -> Value {
 
 fn load_document_parsing(paths: &RuntimePaths) -> Value {
     let mineru = load_mineru_raw(paths);
-    read_json_file(&doc_parsing_path(paths))
+    let mut doc = read_json_file(&doc_parsing_path(paths))
         .filter(Value::is_object)
         .unwrap_or_else(|| {
             json!({
                 "engine": "rust_builtin",
                 "image_caption": false,
+                "auto_vlm_on_scanned_pdf": false,
                 "image_description_model": null,
                 "engines": {
                     "rust_builtin": { "enabled": true },
                     "docling": { "mode": "remote", "api_base_url": "http://localhost:5001", "api_token": "", "do_ocr": true, "do_table_structure": true },
                     "tika": { "server_url": "http://localhost:9998" },
                     "mineru": mineru,
+                    "vlm": { "max_pages": 40, "dpi": 150 },
+                    "xberg": { "api_base_url": "http://localhost:8000", "api_token": "" },
                 }
             })
-        })
+        });
+    if let Some(engines) = doc.get_mut("engines").and_then(Value::as_object_mut) {
+        engines
+            .entry("vlm".to_string())
+            .or_insert_with(|| json!({ "max_pages": 40, "dpi": 150 }));
+        engines
+            .entry("xberg".to_string())
+            .or_insert_with(|| json!({ "api_base_url": "http://localhost:8000", "api_token": "" }));
+    }
+    doc
 }
 
 fn document_parsing_public_payload(paths: &RuntimePaths) -> Value {
@@ -2306,26 +2672,72 @@ fn document_parsing_public_payload(paths: &RuntimePaths) -> Value {
             .and_then(Value::as_str)
             .unwrap_or(""),
     );
+    let mineru_local_found = mineru_cli
+        .get("found")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let resolved_pipeline = deeptutor_docs::pipeline::DocumentParsingConfig::load_from_settings_dir(
+        &paths.settings_dir(),
+    );
+    let vlm_ready = resolved_pipeline.vlm.is_some();
+    let xberg_configured = resolved_pipeline.external_http.is_some();
 
     json!({
         "engine": full.get("engine").cloned().unwrap_or(json!("rust_builtin")),
         "image_caption": full.get("image_caption").and_then(Value::as_bool).unwrap_or(false),
+        "auto_vlm_on_scanned_pdf": full
+            .get("auto_vlm_on_scanned_pdf")
+            .or_else(|| full.get("image_caption"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         "image_description_model": full.get("image_description_model").cloned().unwrap_or(Value::Null),
         "engines": redacted,
         "available_engines": [
-            { "id": "rust_builtin", "name": "Rust Built-in Parser", "description": "Native PDF/DOCX/PPTX/XLSX/EPUB/HTML/Markdown extractor (zero Python).", "installed": true },
-            { "id": "docling", "name": "Docling Serve (Remote HTTP)", "description": "External Docling HTTP layout & OCR service.", "installed": true },
-            { "id": "tika", "name": "Apache Tika (Remote HTTP)", "description": "External Apache Tika server.", "installed": true },
-            { "id": "mineru", "name": "MinerU (Cloud / Local CLI)", "description": "MinerU academic PDF/formula parser.", "installed": true }
+            { "id": "rust_builtin", "name": "Rust Built-in Parser", "description": "Native PDF/DOCX/PPTX/XLSX/EPUB/HTML/Markdown extractor (zero Python).", "available": true, "installed": true, "needs_local_models": false },
+            { "id": "mineru", "name": "MinerU (Cloud / Local CLI)", "description": "High-accuracy Chinese/English textbook PDF, LaTeX formula & table parser.", "available": true, "installed": true, "needs_local_models": false },
+            { "id": "vlm", "name": "Vision LLM (Online / Ollama VLM)", "description": "Multimodal VLM page-to-Markdown transcription for formulas, scans & tables.", "available": true, "installed": true, "needs_local_models": false },
+            { "id": "docling", "name": "Docling Serve (Remote HTTP)", "description": "External Docling HTTP layout, table & OCR service.", "available": true, "installed": true, "needs_local_models": false },
+            { "id": "xberg", "name": "Xberg / External HTTP Bridge", "description": "Rust-native Xberg/Kreuzberg or custom OCR HTTP document extractor.", "available": true, "installed": true, "needs_local_models": false },
+            { "id": "tika", "name": "Apache Tika (Remote HTTP)", "description": "External Apache Tika server.", "available": true, "installed": true, "needs_local_models": false }
         ],
         "readiness": {
             "rust_builtin": { "ready": true, "reason": "ok", "message": "Native Rust extractor is ready." },
             "docling": { "ready": true, "reason": "remote", "message": "Configure Docling Serve URL and test connectivity." },
             "tika": { "ready": true, "reason": "remote", "message": "Configure Apache Tika URL and test connectivity." },
+            "vlm": {
+                "ready": vlm_ready,
+                "reason": if vlm_ready { "vlm_configured" } else { "unconfigured" },
+                "message": if vlm_ready {
+                    "Multimodal VLM endpoint resolved from model catalog or DEEPTUTOR_VLM_*."
+                } else {
+                    "Configure an LLM/VLM profile in model settings or set DEEPTUTOR_VLM_BASE_URL + DEEPTUTOR_VLM_MODEL."
+                }
+            },
+            "xberg": {
+                "ready": xberg_configured,
+                "reason": if xberg_configured { "remote" } else { "unconfigured" },
+                "message": if xberg_configured {
+                    "Configure Xberg/Kreuzberg HTTP URL and test connectivity."
+                } else {
+                    "Set engines.xberg.api_base_url or DEEPTUTOR_PARSER_HTTP_URL."
+                }
+            },
             "mineru": {
-                "ready": mineru_token_set || mineru_cli.get("found").and_then(Value::as_bool).unwrap_or(false),
-                "reason": if mineru_token_set { "cloud_configured" } else { "unconfigured" },
-                "message": if mineru_token_set { "MinerU cloud token configured." } else { "Configure MinerU API token or local CLI path." }
+                "ready": mineru_token_set || mineru_local_found,
+                "reason": if mineru_token_set {
+                    "cloud_configured"
+                } else if mineru_local_found {
+                    "local_cli_found"
+                } else {
+                    "unconfigured"
+                },
+                "message": if mineru_token_set {
+                    "MinerU cloud token configured."
+                } else if mineru_local_found {
+                    "Local MinerU CLI detected on PATH."
+                } else {
+                    "Configure MinerU API token or local CLI path."
+                }
             }
         },
         "installable": ["mineru"],
@@ -2358,6 +2770,8 @@ pub struct DocumentParsingUpdatePayload {
     #[serde(default)]
     pub image_caption: Option<bool>,
     #[serde(default)]
+    pub auto_vlm_on_scanned_pdf: Option<bool>,
+    #[serde(default)]
     pub image_description_model: Option<Value>,
     #[serde(default)]
     pub engines: Option<HashMap<String, Value>>,
@@ -2379,17 +2793,30 @@ pub async fn settings_put_document_parsing_handler(
     if let Some(cap) = payload.image_caption {
         full["image_caption"] = json!(cap);
     }
+    if let Some(auto_vlm) = payload.auto_vlm_on_scanned_pdf {
+        full["auto_vlm_on_scanned_pdf"] = json!(auto_vlm);
+    }
     if let Some(idm) = payload.image_description_model {
         full["image_description_model"] = idm;
     }
+    let mut mineru_updated = false;
     if let Some(updates) = payload.engines
         && let Some(engines_obj) = full.get_mut("engines").and_then(Value::as_object_mut)
     {
         for (name, patch) in updates {
+            if name == "mineru" {
+                mineru_updated = true;
+            }
             let entry = engines_obj.entry(name).or_insert_with(|| json!({}));
             if let (Some(dst), Some(src)) = (entry.as_object_mut(), patch.as_object()) {
                 for (k, v) in src {
-                    if k == "api_token" && v.is_null() {
+                    if k == "api_token"
+                        && (v.is_null()
+                            || v.as_str().is_some_and(|s| {
+                                let t = s.trim();
+                                t.is_empty() || t.chars().all(|c| c == '*')
+                            }))
+                    {
                         continue;
                     }
                     dst.insert(k.clone(), v.clone());
@@ -2399,6 +2826,9 @@ pub async fn settings_put_document_parsing_handler(
     }
     if let Err(err) = write_json_file(&doc_parsing_path(&paths), &full) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    if mineru_updated && let Some(mineru_obj) = full.pointer("/engines/mineru") {
+        let _ = write_json_file(&mineru_path(&paths), mineru_obj);
     }
     Json(document_parsing_public_payload(&paths)).into_response()
 }
@@ -2462,16 +2892,64 @@ pub async fn settings_test_document_parsing_handler(
             settings_test_tika_handler(user, TikaRemoteTestPayload { server_url: url }).await
         }
         "mineru" => {
-            let m = load_mineru_raw(&paths);
-            let ok = m
-                .get("api_token")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            Json(json!({
-                "ok": ok,
-                "message": if ok { "MinerU cloud credentials present." } else { "MinerU token not configured." }
-            }))
-            .into_response()
+            settings_test_mineru_handler(paths, user, MinerUSettingsPayload::default()).await
+        }
+        "vlm" | "vision" | "ollama_vlm" => {
+            let cfg = deeptutor_docs::pipeline::DocumentParsingConfig::load_from_settings_dir(
+                &paths.settings_dir(),
+            );
+            if let Some(vlm) = cfg.vlm {
+                Json(json!({
+                    "ok": true,
+                    "message": format!("VLM parser ready (model '{}' via {}).", vlm.model, vlm.base_url),
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "ok": false,
+                    "message": "No VLM/LLM profile configured for Vision Markdown parsing."
+                }))
+                .into_response()
+            }
+        }
+        "xberg" | "kreuzberg" | "external_http" | "rapiddoc" => {
+            let cfg = deeptutor_docs::pipeline::DocumentParsingConfig::load_from_settings_dir(
+                &paths.settings_dir(),
+            );
+            let Some(ext) = cfg.external_http else {
+                return Json(json!({
+                    "ok": false,
+                    "message": "External HTTP / Xberg parser URL is not configured."
+                }))
+                .into_response();
+            };
+            let base = ext.base_url.trim_end_matches('/');
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(6))
+                .build()
+                .unwrap_or_default();
+            let mut req = client.get(format!("{base}/health"));
+            if !ext.api_key.is_empty() {
+                req = req.header("X-Api-Key", &ext.api_key);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() || resp.status().as_u16() < 500 => Json(json!({
+                    "ok": true,
+                    "message": format!("External HTTP parser reachable at {base} (HTTP {}).", resp.status().as_u16()),
+                }))
+                .into_response(),
+                Ok(resp) => Json(json!({
+                    "ok": false,
+                    "message": format!("External HTTP parser returned HTTP {} at {base}/health.", resp.status().as_u16()),
+                }))
+                .into_response(),
+                Err(err) => Json(json!({
+                    "ok": false,
+                    "message": format!("Could not reach external HTTP parser at {base}: {err}"),
+                }))
+                .into_response(),
+            }
         }
         other => Json(json!({
             "ok": false,
@@ -2795,6 +3273,14 @@ pub async fn settings_put_mineru_handler(
     }
     if let Err(err) = write_json_file(&mineru_path(&paths), &cur) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    // Keep `document_parsing.json -> engines.mineru` in sync when present.
+    if doc_parsing_path(&paths).is_file() {
+        let mut doc = load_document_parsing(&paths);
+        if let Some(engines) = doc.get_mut("engines").and_then(Value::as_object_mut) {
+            engines.insert("mineru".to_string(), cur.clone());
+            let _ = write_json_file(&doc_parsing_path(&paths), &doc);
+        }
     }
     Json(mineru_public_payload(&paths)).into_response()
 }

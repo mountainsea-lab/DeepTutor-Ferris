@@ -1337,6 +1337,7 @@ impl SqliteSessionStore {
         let sql = format!(
             "{SESSION_SUMMARY_SELECT}
              WHERE s.deleted_at IS NULL AND s.id LIKE 'imported\\_%' ESCAPE '\\'
+             GROUP BY s.id
              ORDER BY s.updated_at DESC, s.id ASC
              LIMIT ?1 OFFSET ?2"
         );
@@ -1354,15 +1355,37 @@ impl SqliteSessionStore {
         error: &str,
         assistant_message_id: Option<i64>,
     ) -> Result<bool, StoreError> {
+        self.finish_turn_with_failure(turn_id, status, error, assistant_message_id, "", false)
+    }
+
+    pub fn finish_turn_with_failure(
+        &self,
+        turn_id: &str,
+        status: &str,
+        error: &str,
+        assistant_message_id: Option<i64>,
+        failure_code: &str,
+        retryable: bool,
+    ) -> Result<bool, StoreError> {
         let now = now_unix_secs();
         let conn = self.connect()?;
         let affected = conn.execute(
             "UPDATE turns
              SET status = ?1, error = ?2, updated_at = ?3, finished_at = ?3,
                  assistant_message_id = COALESCE(?4, assistant_message_id),
+                 failure_code = ?5,
+                 retryable = ?6,
                  state_version = state_version + 1
-             WHERE id = ?5",
-            params![status, error, now, assistant_message_id, turn_id],
+             WHERE id = ?7",
+            params![
+                status,
+                error,
+                now,
+                assistant_message_id,
+                failure_code,
+                i64::from(retryable),
+                turn_id
+            ],
         )?;
         Ok(affected > 0)
     }
@@ -1680,6 +1703,18 @@ mod tests {
         assert_eq!(store.list_deleted_sessions(10, 0).unwrap().len(), 1);
         assert!(store.restore_session("sess_alpha").unwrap());
         assert_eq!(store.list_sessions(10, 0, None).unwrap().len(), 1);
+
+        // Regression test for BUG-01: list_imported_sessions must return empty Vec (not Null id error)
+        // when no imported sessions exist, and return distinct rows when multiple exist.
+        assert!(store.list_imported_sessions(50, 0).unwrap().is_empty());
+        store
+            .create_session(Some("imported_a"), Some("Imported A"), None)
+            .unwrap();
+        store
+            .create_session(Some("imported_b"), Some("Imported B"), None)
+            .unwrap();
+        let imported = store.list_imported_sessions(50, 0).unwrap();
+        assert_eq!(imported.len(), 2);
     }
 
     #[test]

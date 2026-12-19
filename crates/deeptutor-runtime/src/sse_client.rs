@@ -162,9 +162,22 @@ impl LlmStepResult {
     }
 }
 
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 #[derive(Debug, Error)]
 pub enum LlmError {
-    #[error("HTTP request failed: {0}")]
+    #[error("HTTP request failed: {}", format_reqwest_error(.0))]
     Http(#[from] reqwest::Error),
     #[error("Provider returned HTTP {status}: {body}")]
     ProviderStatus { status: u16, body: String },

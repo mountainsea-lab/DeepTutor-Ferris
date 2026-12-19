@@ -46,24 +46,25 @@ use deeptutor_core_routes::cowriter_memory_adv_routes::{
 use deeptutor_core_routes::kb_advanced_routes::{
     AddGithubSourcePayload, AddWebSourcePayload, GraphPathQuery, GraphSearchQuery, KbChunksQuery,
     LinkFolderPayload, MoveKbFilePayload, ProviderModePayload, SourcePageQuery,
-    ThreeWayHybridSearchPayload, WebSourceSchedulePayload, kb_add_github_source_handler,
-    kb_add_web_source_handler, kb_cancel_indexing_run_handler, kb_chunks_handler,
-    kb_clear_progress_handler, kb_configs_sync_handler, kb_connect_external_handler,
-    kb_delete_github_source_handler, kb_delete_web_source_handler, kb_download_file_handler,
-    kb_embedding_usage_handler, kb_file_preview_text_handler, kb_get_pipeline_config_handler,
-    kb_graph_get_handler, kb_graph_neighbors_handler, kb_graph_path_handler,
-    kb_graph_search_handler, kb_graphrag_model_compat_handler, kb_indexing_readiness_handler,
-    kb_indexing_run_handler, kb_kiwix_articles_handler, kb_kiwix_catalog_handler,
-    kb_link_folder_handler, kb_list_github_sources_handler, kb_list_ima_handler,
-    kb_list_linked_folders_handler, kb_list_web_sources_handler, kb_move_file_handler,
-    kb_pipeline_model_options_handler, kb_pipeline_preflight_handler, kb_probe_folder_handler,
-    kb_probe_http_connector_handler, kb_put_active_model_handler, kb_put_indexing_policy_handler,
-    kb_put_pipeline_config_handler, kb_put_rag_provider_mode_handler, kb_rag_providers_handler,
-    kb_reindex_config_handler, kb_reindex_handler, kb_source_page_handler,
-    kb_supported_file_types_handler, kb_sync_folder_handler, kb_sync_github_sources_handler,
-    kb_sync_web_sources_handler, kb_task_stream_sse_handler, kb_three_way_hybrid_search_handler,
-    kb_unlink_folder_handler, kb_visual_asset_handler, kb_visual_coverage_handler,
-    kb_web_source_action_handler, kb_web_source_pairings_handler, kb_web_source_schedule_handler,
+    ThreeWayHybridSearchPayload, VisualCoverageQuery, WebSourceSchedulePayload,
+    kb_add_github_source_handler, kb_add_web_source_handler, kb_cancel_indexing_run_handler,
+    kb_chunks_handler, kb_clear_progress_handler, kb_configs_sync_handler,
+    kb_connect_external_handler, kb_delete_github_source_handler, kb_delete_web_source_handler,
+    kb_download_file_handler, kb_embedding_usage_handler, kb_file_preview_text_handler,
+    kb_get_pipeline_config_handler, kb_graph_get_handler, kb_graph_neighbors_handler,
+    kb_graph_path_handler, kb_graph_search_handler, kb_graphrag_model_compat_handler,
+    kb_indexing_readiness_handler, kb_indexing_run_handler, kb_kiwix_articles_handler,
+    kb_kiwix_catalog_handler, kb_link_folder_handler, kb_list_github_sources_handler,
+    kb_list_ima_handler, kb_list_linked_folders_handler, kb_list_web_sources_handler,
+    kb_move_file_handler, kb_pipeline_model_options_handler, kb_pipeline_preflight_handler,
+    kb_probe_folder_handler, kb_probe_http_connector_handler, kb_put_active_model_handler,
+    kb_put_indexing_policy_handler, kb_put_pipeline_config_handler,
+    kb_put_rag_provider_mode_handler, kb_rag_providers_handler, kb_reindex_config_handler,
+    kb_reindex_handler, kb_source_page_handler, kb_supported_file_types_handler,
+    kb_sync_folder_handler, kb_sync_github_sources_handler, kb_sync_web_sources_handler,
+    kb_task_stream_sse_handler, kb_three_way_hybrid_search_handler, kb_unlink_folder_handler,
+    kb_visual_asset_handler, kb_visual_coverage_handler, kb_web_source_action_handler,
+    kb_web_source_pairings_handler, kb_web_source_schedule_handler,
     kb_web_source_sync_jobs_handler,
 };
 use deeptutor_core_routes::kb_routes::list_kbs_handler;
@@ -81,6 +82,7 @@ use deeptutor_core_routes::plugins_space_routes::{
     space_mcp_list_servers_handler, space_mcp_oauth_callback_handler,
     space_mcp_test_server_handler, space_mcp_upsert_server_handler,
 };
+use deeptutor_core_routes::workspace_system_routes::settings_llm_options_handler;
 use serde_json::{Map, Value, json};
 
 use crate::native_routes::{
@@ -111,6 +113,8 @@ pub fn active_routes() -> Vec<&'static str> {
             "POST /api/knowledge-bases/connect-folder",
             "POST /api/knowledge-bases/probe-lightrag-server",
             "POST /api/knowledge-bases/connect-lightrag-server",
+            "POST /api/knowledge-bases/probe-edgequake",
+            "POST /api/knowledge-bases/connect-edgequake",
             "POST /api/knowledge-bases/probe-weknora",
             "POST /api/knowledge-bases/connect-weknora",
             "POST /api/knowledge-bases/list-ima",
@@ -278,7 +282,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/knowledge-bases/rag-pipelines/lightrag/model-options",
-            get(route_kb_pipeline_model_options).fallback(proxy_unported_method),
+            get(route_kb_lightrag_model_options).fallback(proxy_unported_method),
         )
         .route(
             "/api/knowledge-bases/rag-pipelines/{provider}/preflight",
@@ -331,6 +335,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/knowledge-bases/connect-lightrag-server",
             post(route_kb_connect_lightrag_server).fallback(proxy_unported_method),
+        )
+        .route(
+            "/api/knowledge-bases/probe-edgequake",
+            post(route_kb_probe_edgequake).fallback(proxy_unported_method),
+        )
+        .route(
+            "/api/knowledge-bases/connect-edgequake",
+            post(route_kb_connect_edgequake).fallback(proxy_unported_method),
         )
         .route(
             "/api/knowledge-bases/probe-weknora",
@@ -902,7 +914,17 @@ async fn route_kb_pipeline_preflight(
     if let Err(r) = require_user(&state, req.headers()) {
         return r;
     }
-    kb_pipeline_preflight_handler(provider).await
+    kb_pipeline_preflight_handler(state.core.paths.clone(), provider).await
+}
+
+async fn route_kb_lightrag_model_options(State(state): State<AppState>, req: Request) -> Response {
+    if unit_killed_to_original("KB") {
+        return original::proxy(State(state.original), req).await;
+    }
+    if let Err(r) = require_user(&state, req.headers()) {
+        return r;
+    }
+    settings_llm_options_handler(state.core.paths.clone()).await
 }
 
 async fn route_kb_pipeline_model_options(State(state): State<AppState>, req: Request) -> Response {
@@ -988,6 +1010,10 @@ async fn route_kb_connect_lightrag_server(State(state): State<AppState>, req: Re
     route_kb_connect_impl(state, req, "lightrag_server", false).await
 }
 
+async fn route_kb_connect_edgequake(State(state): State<AppState>, req: Request) -> Response {
+    route_kb_connect_impl(state, req, "edgequake", false).await
+}
+
 async fn route_kb_connect_weknora(State(state): State<AppState>, req: Request) -> Response {
     route_kb_connect_impl(state, req, "weknora", true).await
 }
@@ -1040,6 +1066,10 @@ async fn route_kb_probe_folder(State(state): State<AppState>, req: Request) -> R
 
 async fn route_kb_probe_lightrag_server(State(state): State<AppState>, req: Request) -> Response {
     route_kb_probe_http_impl(state, req, "lightrag_server", false).await
+}
+
+async fn route_kb_probe_edgequake(State(state): State<AppState>, req: Request) -> Response {
+    route_kb_probe_http_impl(state, req, "edgequake", false).await
 }
 
 async fn route_kb_probe_weknora(State(state): State<AppState>, req: Request) -> Response {
@@ -1152,6 +1182,7 @@ async fn route_kb_visual_asset(
 async fn route_kb_visual_coverage(
     State(state): State<AppState>,
     Path(kb_name): Path<String>,
+    Query(query): Query<VisualCoverageQuery>,
     req: Request,
 ) -> Response {
     if unit_killed_to_original("KB") {
@@ -1161,7 +1192,7 @@ async fn route_kb_visual_coverage(
         Ok(u) => u,
         Err(r) => return r,
     };
-    kb_visual_coverage_handler(state.core.paths.clone(), user, kb_name).await
+    kb_visual_coverage_handler(state.core.paths.clone(), user, kb_name, query).await
 }
 
 async fn route_kb_source_page(
@@ -1188,10 +1219,11 @@ async fn route_kb_task_stream(
     if unit_killed_to_original("KB") {
         return original::proxy(State(state.original), req).await;
     }
-    if let Err(r) = require_user(&state, req.headers()) {
-        return r;
-    }
-    kb_task_stream_sse_handler(task_id).await
+    let user = match require_user(&state, req.headers()) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    kb_task_stream_sse_handler(state.core.paths.clone(), user, task_id).await
 }
 
 async fn route_kb_reindex_config(

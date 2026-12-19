@@ -265,32 +265,38 @@ pub async fn workspace_data_discover_handler(
     query: DiscoverWorkspaceDataQuery,
 ) -> Response {
     let features_list = [
-        "sessions",
-        "knowledge_bases",
-        "notebooks",
-        "documents",
-        "reading",
-        "mastery_paths",
-        "memory",
-        "books",
-        "calendar",
-        "task_board",
+        ("sessions", "Conversations"),
+        ("knowledge_bases", "Knowledge bases"),
+        ("notebooks", "Notebooks"),
+        ("documents", "Writing"),
+        ("reading", "Immersive Reading"),
+        ("mastery_paths", "Mastery Path"),
+        ("memory", "Memory"),
+        ("books", "Books"),
+        ("calendar", "Calendar"),
+        ("task_board", "Task board"),
     ];
     let mut features = Vec::new();
-    for feat in features_list {
+    for (feat, label) in features_list {
         let dir = feature_dir(&paths, &user, feat);
         let (file_count, size_bytes) = dir_stats(&dir);
         features.push(json!({
             "feature": feat,
+            "label": label,
             "path": dir.display().to_string(),
             "exists": dir.exists(),
+            "files": file_count,
+            "bytes": size_bytes,
             "item_count": file_count,
             "size_bytes": size_bytes,
+            "error": "",
         }));
     }
     Json(json!({
         "source_workspace_id": query.source_workspace_id,
         "features": features,
+        "historical": [],
+        "session_backend": "sqlite",
         "discovered_at": now_utc_iso(),
     }))
     .into_response()
