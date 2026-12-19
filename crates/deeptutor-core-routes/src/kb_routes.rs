@@ -33,10 +33,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 const DEFAULT_RAG_PROVIDER: &str = "llamaindex";
+const LARGE_UPLOAD_BG_THRESHOLD_BYTES: usize = 5 * 1024 * 1024;
 const KNOWN_RAG_PROVIDERS: &[&str] = &[
+    "rust_hybrid",
     "llamaindex",
     "lightrag",
     "lightrag_server",
+    "edgequake",
     "graphrag",
     "pageindex",
     "ima",
@@ -445,7 +448,7 @@ fn default_top_k() -> usize {
 fn validate_kb_name(kb_name: &str) -> Result<String, Response> {
     let trimmed = kb_name.trim();
     if trimmed.is_empty()
-        || trimmed.len() > 120
+        || trimmed.chars().count() > 120
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
@@ -522,6 +525,84 @@ fn count_files_recursive(dir: &Path) -> usize {
     total
 }
 
+fn unix_secs_to_iso8601(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn now_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    unix_secs_to_iso8601(secs)
+}
+
+fn normalize_timestamp_field(val: &Value) -> Option<String> {
+    if let Some(f) = val.as_f64() {
+        return Some(unix_secs_to_iso8601(f as i64));
+    }
+    if let Some(i) = val.as_i64() {
+        return Some(unix_secs_to_iso8601(i));
+    }
+    if let Some(s) = val.as_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if t.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && let Ok(f) = t.parse::<f64>()
+        {
+            return Some(unix_secs_to_iso8601(f as i64));
+        }
+        return Some(t.to_string());
+    }
+    None
+}
+
+fn normalize_kb_metadata_timestamps(metadata: &mut Value) {
+    let Some(obj) = metadata.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "created_at",
+        "updated_at",
+        "last_updated",
+        "last_indexed_at",
+    ] {
+        if let Some(cur) = obj.get(key).cloned() {
+            match normalize_timestamp_field(&cur) {
+                Some(iso) => {
+                    obj.insert(key.to_string(), Value::String(iso));
+                }
+                None => {
+                    obj.remove(key);
+                }
+            }
+        }
+    }
+    if !obj.contains_key("last_updated")
+        && let Some(updated) = obj.get("updated_at").cloned()
+    {
+        obj.insert("last_updated".to_string(), updated);
+    }
+}
+
 fn build_kb_info(
     base_dir: &Path,
     doc: &Value,
@@ -542,7 +623,7 @@ fn build_kb_info(
             .is_file();
 
     let meta_path = kb_dir.join("metadata.json");
-    let metadata: Value = if meta_path.is_file() {
+    let mut metadata: Value = if meta_path.is_file() {
         fs::read_to_string(&meta_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -550,13 +631,129 @@ fn build_kb_info(
     } else {
         json!({ "name": name })
     };
+    normalize_kb_metadata_timestamps(&mut metadata);
+
+    let progress_json: Option<Value> = fs::read_to_string(kb_dir.join("indexing_progress.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let (indexed_docs, indexed_chunks) = if kb_dir
+        .join(deeptutor_rag::index::RUST_RAG_INDEX_FILENAME)
+        .is_file()
+    {
+        deeptutor_rag::index::HybridRagIndex::open_for_kb(&kb_dir)
+            .ok()
+            .map(|idx| {
+                (
+                    idx.document_count().unwrap_or(0),
+                    idx.chunk_count().unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+
+    if let Some(obj) = metadata.as_object_mut() {
+        if !obj.contains_key("last_indexed_at")
+            && let Some(ts) = progress_json
+                .as_ref()
+                .and_then(|p| p.get("updated_at"))
+                .and_then(normalize_timestamp_field)
+        {
+            obj.insert("last_indexed_at".to_string(), Value::String(ts));
+        }
+        if rag_initialized || indexed_docs > 0 {
+            obj.insert("last_indexed_count".to_string(), json!(indexed_docs));
+        }
+    }
 
     let cfg_entry = merged_kb_config(doc, name);
-    let status = cfg_entry
-        .get("status")
+    let prog_status = progress_json
+        .as_ref()
+        .and_then(|p| p.get("status"))
         .and_then(Value::as_str)
-        .unwrap_or("ready")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let status = match prog_status.as_deref() {
+        Some("processing" | "running" | "indexing") => "processing".to_string(),
+        Some("failed" | "error") => "error".to_string(),
+        _ => cfg_entry
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("ready")
+            .to_string(),
+    };
+    let rag_provider = metadata
+        .get("rag_provider")
+        .and_then(Value::as_str)
+        .or_else(|| cfg_entry.get("rag_provider").and_then(Value::as_str))
+        .unwrap_or(DEFAULT_RAG_PROVIDER)
         .to_string();
+    let emb_model = metadata
+        .get("embedding_model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("local-bm25-tfidf")
+        .to_string();
+    let active_sig = format!("{rag_provider}:{emb_model}");
+    let index_versions: Vec<Value> = if rag_initialized || progress_json.is_some() {
+        let created_ts = metadata
+            .get("last_indexed_at")
+            .or_else(|| metadata.get("last_updated"))
+            .or_else(|| metadata.get("created_at"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(now_iso8601);
+        let failure_summary = if raw_count > 0 && indexed_chunks == 0 && status != "processing" {
+            Some(
+                "0 text chunks indexed (likely scanned image PDF — switch Document Parsing to MinerU, Docling, or VLM in Settings and click Reindex).",
+            )
+        } else {
+            None
+        };
+        let ver_state = if status == "processing" {
+            "building"
+        } else {
+            "ready"
+        };
+        vec![json!({
+            "version": "v1",
+            "signature": active_sig,
+            "provider": rag_provider,
+            "state": ver_state,
+            "model": emb_model,
+            "embedding_model": emb_model,
+            "binding": "rust_builtin",
+            "created_at": created_ts,
+            "ready": ver_state == "ready",
+            "failure_summary": failure_summary,
+        })]
+    } else {
+        Vec::new()
+    };
+
+    let progress_payload = if status == "processing" {
+        let mut obj = progress_json
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let pct = obj.get("progress").and_then(Value::as_u64).unwrap_or(10);
+        obj.entry("stage".to_string())
+            .or_insert_with(|| json!("processing_documents"));
+        obj.entry("percent".to_string())
+            .or_insert_with(|| json!(pct));
+        obj.entry("progress_percent".to_string())
+            .or_insert_with(|| json!(pct));
+        if !obj.contains_key("message")
+            && let Some(act) = obj.get("activity").cloned()
+        {
+            obj.insert("message".to_string(), act);
+        }
+        Value::Object(obj)
+    } else {
+        Value::Null
+    };
+
     let own_prefix = if is_admin { "admin:kb:" } else { "user:kb:" };
     json!({
         "id": format!("{own_prefix}{name}"),
@@ -567,11 +764,18 @@ fn build_kb_info(
             "images": images_count,
             "content_lists": content_lists_count,
             "rag_initialized": rag_initialized,
+            "rag_provider": rag_provider,
+            "indexed_documents": indexed_docs,
+            "indexed_chunks": indexed_chunks,
+            "needs_reindex": false,
+            "active_match": raw_count == 0 || status == "processing",
+            "active_signature": if index_versions.is_empty() { Value::Null } else { json!(active_sig) },
+            "index_versions": index_versions,
         },
         "metadata": metadata,
         "path": kb_dir.display().to_string(),
         "status": status,
-        "progress": Value::Null,
+        "progress": progress_payload,
         "source": if is_admin { "admin" } else { "user" },
         "assigned": false,
         "read_only": false,
@@ -682,7 +886,9 @@ pub async fn create_kb_multipart_handler(
     let mut name = String::new();
     let mut rag_provider = DEFAULT_RAG_PROVIDER.to_string();
     let mut search_mode = String::new();
+    let mut embedding_model_selection: Option<Value> = None;
     let mut uploads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut rel_paths: Vec<String> = Vec::new();
 
     while let Ok(Some(field)) = multipart.next_field().await {
         let field_name = field.name().unwrap_or("").to_string();
@@ -702,6 +908,18 @@ pub async fn create_kb_multipart_handler(
             "search_mode" => {
                 if let Ok(v) = field.text().await {
                     search_mode = v.trim().to_ascii_lowercase();
+                }
+            }
+            "embedding_model" => {
+                if let Ok(v) = field.text().await
+                    && let Ok(parsed) = serde_json::from_str::<Value>(v.trim())
+                {
+                    embedding_model_selection = Some(parsed);
+                }
+            }
+            "rel_paths" => {
+                if let Ok(v) = field.text().await {
+                    rel_paths.push(v.trim().to_string());
                 }
             }
             "files" => {
@@ -735,9 +953,16 @@ pub async fn create_kb_multipart_handler(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
 
+    let mut total_upload_bytes = 0usize;
     let mut saved_files = Vec::new();
-    for (fname, bytes) in uploads {
-        let rel = match sanitize_rel_path(&fname) {
+    for (idx, (fname, bytes)) in uploads.into_iter().enumerate() {
+        total_upload_bytes += bytes.len();
+        let chosen_rel = rel_paths
+            .get(idx)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fname.as_str());
+        let rel = match sanitize_rel_path(chosen_rel) {
             Ok(p) => p,
             Err(r) => return r,
         };
@@ -753,17 +978,21 @@ pub async fn create_kb_multipart_handler(
         saved_files.push(rel.to_string_lossy().replace('\\', "/"));
     }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let meta = json!({
+    let now_iso = now_iso8601();
+    let mut meta = json!({
         "name": kb_name,
         "type": "standard",
         "rag_provider": rag_provider,
-        "created_at": now,
-        "updated_at": now,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "last_updated": now_iso,
     });
+    if let (Some(obj), Some(emb_sel)) = (meta.as_object_mut(), embedding_model_selection) {
+        if let Some(mid) = emb_sel.get("model_id").and_then(Value::as_str) {
+            obj.insert("embedding_model".to_string(), json!(mid));
+        }
+        obj.insert("embedding_model_selection".to_string(), emb_sel);
+    }
     let _ = fs::write(
         kb_dir.join("metadata.json"),
         serde_json::to_string_pretty(&meta).unwrap_or_default(),
@@ -787,22 +1016,59 @@ pub async fn create_kb_multipart_handler(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
+    let mut parse_reports = Vec::new();
     let task_id = if !saved_files.is_empty() {
-        if let Ok(index) = deeptutor_rag::index::HybridRagIndex::open_for_kb(&kb_dir)
-            && let Ok(client) = reqwest::Client::builder().no_proxy().build()
-        {
-            let embedder = deeptutor_rag::embedder::resolve_active_embedding(&paths);
-            let _ = index
-                .sync_kb_directory(&kb_dir, &client, embedder.as_ref())
-                .await;
+        let tid = format!("kb_create_{}", uuid::Uuid::new_v4().simple());
+        if total_upload_bytes > LARGE_UPLOAD_BG_THRESHOLD_BYTES {
+            write_kb_indexing_progress(
+                &kb_dir,
+                &kb_name,
+                &tid,
+                "processing",
+                15,
+                saved_files.len(),
+            );
+            let bg_paths = paths.clone();
+            let bg_kb_dir = kb_dir.clone();
+            let bg_kb_name = kb_name.clone();
+            let bg_files = saved_files.clone();
+            let bg_tid = tid.clone();
+            tokio::spawn(async move {
+                if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
+                    let _ = run_kb_parse_and_sync(
+                        &bg_paths,
+                        &bg_kb_dir,
+                        &bg_kb_name,
+                        &bg_files,
+                        &client,
+                    )
+                    .await;
+                }
+                write_kb_indexing_progress(
+                    &bg_kb_dir,
+                    &bg_kb_name,
+                    &bg_tid,
+                    "completed",
+                    100,
+                    bg_files.len(),
+                );
+            });
+        } else if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
+            parse_reports =
+                run_kb_parse_and_sync(&paths, &kb_dir, &kb_name, &saved_files, &client).await;
         }
-        Value::String(format!("kb_create_{}", uuid::Uuid::new_v4().simple()))
+        Value::String(tid)
     } else {
         Value::Null
     };
 
     let msg = if saved_files.is_empty() {
         format!("Knowledge base '{kb_name}' created (no documents yet).")
+    } else if total_upload_bytes > LARGE_UPLOAD_BG_THRESHOLD_BYTES {
+        format!(
+            "Knowledge base '{kb_name}' created; indexing {} large file(s) in background.",
+            saved_files.len()
+        )
     } else {
         format!(
             "Knowledge base '{kb_name}' created and indexed {} file(s).",
@@ -814,8 +1080,151 @@ pub async fn create_kb_multipart_handler(
         "name": kb_name,
         "files": saved_files,
         "task_id": task_id,
+        "parsing": parse_reports,
     }))
     .into_response()
+}
+
+fn write_kb_indexing_progress(
+    kb_dir: &Path,
+    kb_name: &str,
+    task_id: &str,
+    status: &str,
+    progress: u32,
+    file_count: usize,
+) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let path = kb_dir.join("indexing_progress.json");
+    let prev: Option<Value> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let started_at = prev
+        .as_ref()
+        .filter(|p| p.get("task_id").and_then(Value::as_str) == Some(task_id))
+        .and_then(|p| p.get("started_at").and_then(Value::as_f64))
+        .unwrap_or(now);
+    let finished_at = if matches!(status, "completed" | "failed" | "cancelled") {
+        json!(now)
+    } else {
+        Value::Null
+    };
+    let body = json!({
+        "kb_name": kb_name,
+        "task_id": task_id,
+        "status": status,
+        "progress": progress,
+        "files": file_count,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "updated_at": now,
+    });
+    let _ = fs::write(
+        &path,
+        serde_json::to_string_pretty(&body).unwrap_or_default(),
+    );
+}
+
+/// Run the configured multi-engine document parsing pipeline (`MinerU` / `Docling` / `Tika` /
+/// `VLM` / `Xberg` / `rust_builtin`) for newly uploaded files, persist high-fidelity Markdown
+/// caches under `<kb_dir>/parsed/`, synchronize the native SQLite `HybridRagIndex`, and push
+/// documents into any configured external `EdgeQuake` / `lightrag-server` engine.
+async fn run_kb_parse_and_sync(
+    paths: &RuntimePaths,
+    kb_dir: &Path,
+    kb_name: &str,
+    rel_files: &[String],
+    client: &reqwest::Client,
+) -> Vec<Value> {
+    let parse_cfg = deeptutor_docs::pipeline::DocumentParsingConfig::load_from_settings_dir(
+        &paths.settings_dir(),
+    );
+    let ext_graph = deeptutor_rag::lightrag::DualModeLightRag::from_env_and_settings(
+        &paths.settings_dir(),
+        Some(kb_dir),
+        None,
+    );
+
+    let mut reports = Vec::with_capacity(rel_files.len());
+    for rel in rel_files {
+        let raw_path = kb_dir.join("raw").join(rel);
+        let Ok(bytes) = fs::read(&raw_path) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        match deeptutor_docs::pipeline::parse_and_cache_kb_file(
+            client, &parse_cfg, kb_dir, rel, &bytes,
+        )
+        .await
+        {
+            Ok(meta) => {
+                let mut ext_ingested = false;
+                if ext_graph.is_external() {
+                    let md_text =
+                        deeptutor_docs::pipeline::load_valid_parsed_markdown(kb_dir, rel, &bytes)
+                            .map(|(md, _)| md)
+                            .unwrap_or_default();
+                    let fname = Path::new(rel)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(rel.as_str());
+                    if let Ok(ing) = ext_graph
+                        .ingest_document(kb_name, fname, &md_text, Some(&bytes), None, client)
+                        .await
+                    {
+                        ext_ingested = ing.ingested;
+                    }
+                }
+                reports.push(json!({
+                    "file": rel,
+                    "engine": meta.engine,
+                    "format": meta.format,
+                    "fallback_warning": meta.fallback_warning,
+                    "external_ingested": ext_ingested,
+                }));
+            }
+            Err(err) => {
+                reports.push(json!({
+                    "file": rel,
+                    "engine": parse_cfg.engine,
+                    "error": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    if let Ok(index) = deeptutor_rag::index::HybridRagIndex::open_for_kb(kb_dir) {
+        let embedder = deeptutor_rag::embedder::resolve_active_embedding(paths);
+        let _ = index
+            .sync_kb_directory(kb_dir, client, embedder.as_ref())
+            .await;
+        touch_kb_indexed_timestamps(kb_dir);
+    }
+
+    reports
+}
+
+fn touch_kb_indexed_timestamps(kb_dir: &Path) {
+    let meta_path = kb_dir.join("metadata.json");
+    let mut meta: Value = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    normalize_kb_metadata_timestamps(&mut meta);
+    let now_iso = now_iso8601();
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("updated_at".to_string(), Value::String(now_iso.clone()));
+        obj.insert("last_updated".to_string(), Value::String(now_iso.clone()));
+        obj.insert("last_indexed_at".to_string(), Value::String(now_iso));
+    }
+    let _ = fs::write(
+        &meta_path,
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -1031,6 +1440,7 @@ pub async fn upload_kb_files_handler(
 
     let mut dest_subdir: Option<PathBuf> = None;
     let mut uploads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut rel_paths: Vec<String> = Vec::new();
     while let Ok(Some(field)) = multipart.next_field().await {
         let field_name = field.name().unwrap_or("").to_string();
         if field_name == "dest_subdir" {
@@ -1041,6 +1451,10 @@ pub async fn upload_kb_files_handler(
                     Ok(p) => Some(p),
                     Err(r) => return r,
                 };
+            }
+        } else if field_name == "rel_paths" {
+            if let Ok(v) = field.text().await {
+                rel_paths.push(v.trim().to_string());
             }
         } else if field_name == "files" || field.file_name().is_some() {
             let fname = field.file_name().unwrap_or("").trim().to_string();
@@ -1060,9 +1474,16 @@ pub async fn upload_kb_files_handler(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
 
+    let mut total_upload_bytes = 0usize;
     let mut saved = Vec::new();
-    for (fname, bytes) in uploads {
-        let rel = match sanitize_rel_path(&fname) {
+    for (idx, (fname, bytes)) in uploads.into_iter().enumerate() {
+        total_upload_bytes += bytes.len();
+        let chosen_rel = rel_paths
+            .get(idx)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fname.as_str());
+        let rel = match sanitize_rel_path(chosen_rel) {
             Ok(p) => match &dest_subdir {
                 Some(sub) => sub.join(p),
                 None => p,
@@ -1081,20 +1502,38 @@ pub async fn upload_kb_files_handler(
         saved.push(rel.to_string_lossy().replace('\\', "/"));
     }
 
-    if let Ok(index) = deeptutor_rag::index::HybridRagIndex::open_for_kb(&kb_dir)
-        && let Ok(client) = reqwest::Client::builder().no_proxy().build()
-    {
-        let embedder = deeptutor_rag::embedder::resolve_active_embedding(&paths);
-        let _ = index
-            .sync_kb_directory(&kb_dir, &client, embedder.as_ref())
-            .await;
+    let task_id = format!("kb_upload_{}", uuid::Uuid::new_v4().simple());
+    let mut parse_reports = Vec::new();
+    if total_upload_bytes > LARGE_UPLOAD_BG_THRESHOLD_BYTES {
+        write_kb_indexing_progress(&kb_dir, &name, &task_id, "processing", 15, saved.len());
+        let bg_paths = paths.clone();
+        let bg_kb_dir = kb_dir.clone();
+        let bg_name = name.clone();
+        let bg_files = saved.clone();
+        let bg_tid = task_id.clone();
+        tokio::spawn(async move {
+            if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
+                let _ = run_kb_parse_and_sync(&bg_paths, &bg_kb_dir, &bg_name, &bg_files, &client)
+                    .await;
+            }
+            write_kb_indexing_progress(
+                &bg_kb_dir,
+                &bg_name,
+                &bg_tid,
+                "completed",
+                100,
+                bg_files.len(),
+            );
+        });
+    } else if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
+        parse_reports = run_kb_parse_and_sync(&paths, &kb_dir, &name, &saved, &client).await;
     }
 
-    let task_id = format!("kb_upload_{}", uuid::Uuid::new_v4().simple());
     Json(json!({
         "message": format!("Uploaded {} files and updated native Rust index.", saved.len()),
         "files": saved,
         "task_id": task_id,
+        "parsing": parse_reports,
     }))
     .into_response()
 }
@@ -1127,6 +1566,7 @@ pub async fn delete_kb_file_handler(
         }
         fs::remove_file(&target)
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        deeptutor_docs::pipeline::remove_parsed_cache(&kb_dir, &rel_for_task);
         let was_indexed = if kb_dir
             .join(deeptutor_rag::index::RUST_RAG_INDEX_FILENAME)
             .is_file()
@@ -1204,8 +1644,12 @@ pub async fn search_kb_handler(
     };
 
     match provider.as_str() {
-        "lightrag" | "lightrag_server" => {
-            let engine = deeptutor_rag::lightrag::DualModeLightRag::from_env();
+        "lightrag" | "lightrag_server" | "lightrag-server" | "edgequake" => {
+            let engine = deeptutor_rag::lightrag::DualModeLightRag::from_env_and_settings(
+                &paths.settings_dir(),
+                Some(&kb_dir),
+                Some(provider.as_str()),
+            );
             match engine
                 .search(
                     &kb_dir,
@@ -1233,9 +1677,15 @@ pub async fn search_kb_handler(
                         res.hits = hits;
                         rerank_engine = Value::String(eng.to_string());
                     }
+                    let reported_provider = if provider == "edgequake" || res.engine == "edgequake"
+                    {
+                        "edgequake"
+                    } else {
+                        "lightrag"
+                    };
                     let mut val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
                     if let Some(obj) = val.as_object_mut() {
-                        obj.insert("provider".into(), Value::String("lightrag".into()));
+                        obj.insert("provider".into(), Value::String(reported_provider.into()));
                         obj.insert("rerank_engine".into(), rerank_engine);
                     }
                     Json(val).into_response()

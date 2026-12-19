@@ -14,6 +14,7 @@ pub mod embedder;
 pub mod graph;
 pub mod index;
 pub mod lightrag;
+pub mod llm_graph;
 pub mod pageindex;
 pub mod rerank;
 pub mod retrieval;

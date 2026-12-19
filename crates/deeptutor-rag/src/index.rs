@@ -6,12 +6,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use deeptutor_docs::pipeline::load_valid_parsed_markdown;
 use deeptutor_docs::{DEFAULT_MAX_EXTRACTED_CHARS, extract_document_bytes};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::RagError;
+use crate::chunk::chunk_text_formula_aware;
 use crate::embedder::{EmbeddingProfile, embed_texts};
 
 pub const RUST_RAG_INDEX_FILENAME: &str = "rust_rag_index.db";
@@ -144,59 +146,108 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     if denom <= 1e-12 { 0.0 } else { dot / denom }
 }
 
-/// Bilingual ASCII-word + CJK-character tokenizer for BM25 scoring.
+fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{3040}'..='\u{309f}'
+            | '\u{30a0}'..='\u{30ff}'
+            | '\u{ac00}'..='\u{d7af}'
+    )
+}
+
+/// Multilingual + CJK bigram + LaTeX math command tokenizer for BM25 scoring.
+///
+/// Emits:
+/// - Lowercased Unicode words (English, European, Cyrillic, Greek, etc., len >= 2)
+/// - LaTeX control sequence stems (`\frac`, `\int`, `\nabla`, `\alpha` -> `frac`, `int`, `nabla`, `alpha`)
+/// - CJK unigrams AND adjacent CJK bigrams (`傅里叶变换` -> `傅`, `里`, `叶`, `变`, `换`, `傅里`, `里叶`, `叶变`, `变换`)
 pub fn tokenize_bilingual(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            cur.push(ch.to_ascii_lowercase());
+    let mut word_buf = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+    let mut chars = text.chars().peekable();
+
+    let flush_word = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.chars().count() >= 2 {
+            out.push(std::mem::take(buf));
         } else {
-            if cur.len() >= 2 {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
+            buf.clear();
+        }
+    };
+    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+        if run.is_empty() {
+            return;
+        }
+        for &c in run.iter() {
+            out.push(c.to_string());
+        }
+        for pair in run.windows(2) {
+            let mut bigram = String::with_capacity(6);
+            bigram.push(pair[0]);
+            bigram.push(pair[1]);
+            out.push(bigram);
+        }
+        run.clear();
+    };
+
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            flush_word(&mut word_buf, &mut out);
+            flush_cjk(&mut cjk_run, &mut out);
+            let mut cmd = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_alphabetic() {
+                    cmd.push(next.to_ascii_lowercase());
+                    chars.next();
+                } else {
+                    break;
+                }
             }
-            if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
-                out.push(ch.to_string());
+            if cmd.len() >= 2 {
+                out.push(cmd);
             }
+            continue;
+        }
+
+        if is_cjk_ideograph(ch) {
+            flush_word(&mut word_buf, &mut out);
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_cjk(&mut cjk_run, &mut out);
+            for lc in ch.to_lowercase() {
+                word_buf.push(lc);
+            }
+        } else {
+            flush_word(&mut word_buf, &mut out);
+            flush_cjk(&mut cjk_run, &mut out);
         }
     }
-    if cur.len() >= 2 {
-        out.push(cur);
-    }
+    flush_word(&mut word_buf, &mut out);
+    flush_cjk(&mut cjk_run, &mut out);
     out
 }
 
-fn split_chunks(text: &str, chunk_chars: usize, overlap: usize) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return Vec::new();
+fn split_chunks(
+    doc_id: &str,
+    filename: &str,
+    text: &str,
+    chunk_chars: usize,
+    overlap: usize,
+) -> Vec<String> {
+    if let Ok(chunks) = chunk_text_formula_aware(doc_id, filename, text, chunk_chars, overlap)
+        && !chunks.is_empty()
+    {
+        return chunks.into_iter().map(|c| c.content).collect();
     }
-    if chars.len() <= chunk_chars {
-        let trimmed = text.trim();
-        return if trimmed.is_empty() {
-            Vec::new()
-        } else {
-            vec![trimmed.to_string()]
-        };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        vec![trimmed.to_string()]
     }
-    let step = chunk_chars.saturating_sub(overlap).max(1);
-    let mut chunks = Vec::new();
-    let mut start = 0usize;
-    while start < chars.len() {
-        let end = (start + chunk_chars).min(chars.len());
-        let piece: String = chars[start..end].iter().collect();
-        let trimmed = piece.trim();
-        if !trimmed.is_empty() {
-            chunks.push(trimmed.to_string());
-        }
-        if end == chars.len() {
-            break;
-        }
-        start += step;
-    }
-    chunks
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +319,89 @@ impl HybridRagIndex {
         Ok(rows)
     }
 
+    /// Ingest pre-extracted or high-fidelity parsed Markdown text directly with formula-aware
+    /// chunking and incremental `content_hash` deduplication.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_text(
+        &self,
+        doc_id: &str,
+        filename: &str,
+        content_hash: &str,
+        format: &str,
+        text: &str,
+        client: &reqwest::Client,
+        embedder: Option<&EmbeddingProfile>,
+    ) -> Result<(bool, usize, usize), RagError> {
+        {
+            let conn = self.connect()?;
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT content_hash FROM rag_documents WHERE doc_id = ?1",
+                    [doc_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing.as_deref() == Some(content_hash) {
+                return Ok((false, 0, 0));
+            }
+        }
+
+        let chunks = split_chunks(
+            doc_id,
+            filename,
+            text,
+            DEFAULT_CHUNK_CHARS,
+            DEFAULT_CHUNK_OVERLAP,
+        );
+        if chunks.is_empty() {
+            return Ok((false, 0, 0));
+        }
+
+        let vectors: Option<Vec<Vec<f32>>> = if let Some(prof) = embedder {
+            embed_texts(client, prof, &chunks).await.ok()
+        } else {
+            None
+        };
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM rag_documents WHERE doc_id = ?1", [doc_id])?;
+        tx.execute(
+            "INSERT INTO rag_documents (doc_id, filename, content_hash, format, char_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                doc_id,
+                filename,
+                content_hash,
+                format,
+                text.chars().count() as i64,
+                now_unix_secs(),
+            ],
+        )?;
+
+        let mut embedded_count = 0usize;
+        for (i, chunk_text) in chunks.iter().enumerate() {
+            let chunk_id = format!("{doc_id}#c{i}");
+            let tokens = tokenize_bilingual(chunk_text);
+            let tokens_json = serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".to_string());
+            let blob = vectors
+                .as_ref()
+                .and_then(|vs| vs.get(i))
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    embedded_count += 1;
+                    encode_f32_vec(v)
+                });
+            tx.execute(
+                "INSERT INTO rag_chunks (chunk_id, doc_id, chunk_index, text, tokens_json, embedding_blob)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![chunk_id, doc_id, i as i64, chunk_text, tokens_json, blob],
+            )?;
+        }
+        tx.commit()?;
+        Ok((true, chunks.len(), embedded_count))
+    }
+
     /// Ingest a single document buffer incrementally (skips re-indexing if SHA-256 unchanged).
     pub async fn ingest_bytes(
         &self,
@@ -293,58 +427,21 @@ impl HybridRagIndex {
         }
 
         let extracted = extract_document_bytes(filename, bytes, DEFAULT_MAX_EXTRACTED_CHARS)?;
-        let chunks = split_chunks(&extracted.text, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP);
-        if chunks.is_empty() {
-            return Ok((false, 0, 0));
-        }
-
-        let vectors: Option<Vec<Vec<f32>>> = if let Some(prof) = embedder {
-            embed_texts(client, prof, &chunks).await.ok()
-        } else {
-            None
-        };
-
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM rag_documents WHERE doc_id = ?1", [doc_id])?;
-        tx.execute(
-            "INSERT INTO rag_documents (doc_id, filename, content_hash, format, char_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                doc_id,
-                filename,
-                hash,
-                extracted.format,
-                extracted.text.chars().count() as i64,
-                now_unix_secs(),
-            ],
-        )?;
-
-        let mut embedded_count = 0usize;
-        for (i, text) in chunks.iter().enumerate() {
-            let chunk_id = format!("{doc_id}#c{i}");
-            let tokens = tokenize_bilingual(text);
-            let tokens_json = serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".to_string());
-            let blob = vectors
-                .as_ref()
-                .and_then(|vs| vs.get(i))
-                .filter(|v| !v.is_empty())
-                .map(|v| {
-                    embedded_count += 1;
-                    encode_f32_vec(v)
-                });
-            tx.execute(
-                "INSERT INTO rag_chunks (chunk_id, doc_id, chunk_index, text, tokens_json, embedding_blob)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![chunk_id, doc_id, i as i64, text, tokens_json, blob],
-            )?;
-        }
-        tx.commit()?;
-        Ok((true, chunks.len(), embedded_count))
+        self.ingest_text(
+            doc_id,
+            filename,
+            &hash,
+            &extracted.format,
+            &extracted.text,
+            client,
+            embedder,
+        )
+        .await
     }
 
-    /// Incrementally synchronize `<kb_dir>/raw/` (and fallback `<kb_dir>/content_list/` JSON files)
-    /// into `<kb_dir>/rust_rag_index.db`.
+    /// Incrementally synchronize `<kb_dir>/raw/` (preferring high-fidelity `<kb_dir>/parsed/`
+    /// Markdown caches from MinerU/Docling/VLM/Xberg when available, and falling back to
+    /// `<kb_dir>/content_list/` JSON files) into `<kb_dir>/rust_rag_index.db`.
     pub async fn sync_kb_directory(
         &self,
         kb_dir: &Path,
@@ -372,6 +469,7 @@ impl HybridRagIndex {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let rel_from_raw = rel.strip_prefix("raw/").unwrap_or(&rel);
             let filename = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -382,10 +480,32 @@ impl HybridRagIndex {
             if bytes.is_empty() {
                 continue;
             }
-            match self
-                .ingest_bytes(&rel, filename, &bytes, client, embedder)
-                .await
+
+            let ingest_res = if let Some((parsed_md, meta)) =
+                load_valid_parsed_markdown(kb_dir, rel_from_raw, &bytes)
             {
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                hasher.update(b"\n--parsed--\n");
+                hasher.update(parsed_md.as_bytes());
+                let combined_hash = format!("{:x}", hasher.finalize());
+                let fmt = format!("parsed:{}", meta.engine);
+                self.ingest_text(
+                    &rel,
+                    filename,
+                    &combined_hash,
+                    &fmt,
+                    &parsed_md,
+                    client,
+                    embedder,
+                )
+                .await
+            } else {
+                self.ingest_bytes(&rel, filename, &bytes, client, embedder)
+                    .await
+            };
+
+            match ingest_res {
                 Ok((true, chunks, emb)) => {
                     stats.indexed_docs += 1;
                     stats.total_chunks += chunks;
@@ -719,5 +839,58 @@ mod tests {
         assert_eq!(res.hits[0].filename, "fourier.md");
         assert_eq!(res.hits[0].bm25_rank, Some(1));
         assert_eq!(res.hits[0].vector_rank, Some(1));
+    }
+
+    #[tokio::test]
+    async fn tokenizer_handles_cjk_bigrams_multilingual_and_latex_commands_and_prefers_parsed_cache()
+     {
+        let toks = tokenize_bilingual("傅里叶变换 \\int_{-\\infty}^{\\infty} \\nabla f(x) Über");
+        assert!(toks.contains(&"傅里".to_string()));
+        assert!(toks.contains(&"变换".to_string()));
+        assert!(toks.contains(&"int".to_string()));
+        assert!(toks.contains(&"nabla".to_string()));
+        assert!(toks.contains(&"über".to_string()));
+
+        // Verify sync_kb_directory indexes the cached parsed Markdown (e.g., from MinerU/VLM)
+        // instead of raw unparsed binary bytes.
+        let dir = tempdir().unwrap();
+        let kb_dir = dir.path().join("textbook");
+        fs::create_dir_all(kb_dir.join("raw")).unwrap();
+        let raw_bytes = b"raw-binary-scan-placeholder";
+        fs::write(kb_dir.join("raw").join("scan.bin"), raw_bytes).unwrap();
+        let parsed_doc = deeptutor_docs::ExtractedDocument {
+            title: "scan.bin".to_string(),
+            format: "markdown".to_string(),
+            text: "# 高等数学\n\n拉格朗日中值定理：$$f(b)-f(a) = f'(\\xi)(b-a)$$".to_string(),
+            pages: vec![
+                "# 高等数学\n\n拉格朗日中值定理：$$f(b)-f(a) = f'(\\xi)(b-a)$$".to_string(),
+            ],
+            outline: Vec::new(),
+            truncated: false,
+            engine: "mineru_cloud".to_string(),
+        };
+        let parsed_out = deeptutor_docs::pipeline::ParsedDocumentOutput {
+            document: parsed_doc,
+            content_list: None,
+            pdf_inspection: None,
+            fallback_warning: None,
+        };
+        deeptutor_docs::pipeline::save_parsed_cache(&kb_dir, "scan.bin", raw_bytes, &parsed_out)
+            .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let index = HybridRagIndex::open_for_kb(&kb_dir).unwrap();
+        let st = index
+            .sync_kb_directory(&kb_dir, &client, None)
+            .await
+            .unwrap();
+        assert_eq!(st.indexed_docs, 1);
+
+        let res = index
+            .search("textbook", "拉格朗日中值定理", "bm25", 3, &client, None)
+            .await
+            .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert!(res.hits[0].snippet.contains("f'(\\xi)"));
     }
 }

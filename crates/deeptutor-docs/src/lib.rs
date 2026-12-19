@@ -15,11 +15,14 @@ pub mod dual_mode;
 pub mod marginnote4;
 pub mod office;
 pub mod pdf;
+pub mod pipeline;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_MAX_EXTRACTED_CHARS: usize = 200_000;
+/// Higher extraction budget used when caching full textbooks/manuals into a Knowledge Base.
+pub const KB_MAX_EXTRACTED_CHARS: usize = 2_000_000;
 
 #[derive(Debug, Error)]
 pub enum DocsError {

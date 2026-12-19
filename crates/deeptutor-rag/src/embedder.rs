@@ -54,23 +54,72 @@ pub fn resolve_embedding_from_catalog(path: &Path) -> Option<EmbeddingProfile> {
     let raw = fs::read_to_string(path).ok()?;
     let root: Value = serde_json::from_str(&raw).ok()?;
     let emb = root.get("services")?.get("embedding")?;
-    let active_pid = emb.get("active_profile_id").and_then(Value::as_str)?;
-    let profiles = emb.get("profiles")?.as_array()?;
-    let profile = profiles
-        .iter()
-        .find(|p| p.get("id").and_then(Value::as_str) == Some(active_pid))?;
-
-    let conn = profile
-        .get("connection_id")
+    let active_pid = emb
+        .get("active_profile_id")
         .and_then(Value::as_str)
-        .and_then(|cid| {
-            root.get("connections")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
-                })
+        .filter(|s| !s.trim().is_empty());
+    let profiles = emb.get("profiles")?.as_array()?;
+    let profile = active_pid
+        .and_then(|pid| {
+            profiles
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+        })
+        .or_else(|| profiles.first())?;
+
+    let active_mid = emb
+        .get("active_model_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            profile
+                .get("active_model_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
         });
+    let models = profile.get("models").and_then(Value::as_array)?;
+    let model_entry = active_mid
+        .and_then(|mid| {
+            models.iter().find(|m| {
+                m.get("id").and_then(Value::as_str) == Some(mid)
+                    || m.get("model").and_then(Value::as_str) == Some(mid)
+            })
+        })
+        .or_else(|| models.first())?;
+    let model = model_entry
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if model.is_empty() {
+        return None;
+    }
+
+    let conn_id = model_entry
+        .pointer("/provider_ref/connection_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            profile
+                .pointer("/provider_ref/connection_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            profile
+                .get("connection_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        });
+    let conn = conn_id.and_then(|cid| {
+        root.get("connections")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+            })
+    });
 
     let pick_str = |key: &str| -> String {
         profile
@@ -91,29 +140,6 @@ pub fn resolve_embedding_from_catalog(path: &Path) -> Option<EmbeddingProfile> {
     let base_url = pick_str("base_url");
     let api_key = pick_str("api_key");
     if base_url.is_empty() {
-        return None;
-    }
-
-    let active_mid = emb
-        .get("active_model_id")
-        .and_then(Value::as_str)
-        .or_else(|| profile.get("active_model_id").and_then(Value::as_str));
-    let models = profile.get("models").and_then(Value::as_array)?;
-    let model_entry = active_mid
-        .and_then(|mid| {
-            models.iter().find(|m| {
-                m.get("id").and_then(Value::as_str) == Some(mid)
-                    || m.get("model").and_then(Value::as_str) == Some(mid)
-            })
-        })
-        .or_else(|| models.first())?;
-    let model = model_entry
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    if model.is_empty() {
         return None;
     }
 
