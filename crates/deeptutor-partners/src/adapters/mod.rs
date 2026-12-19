@@ -1,0 +1,34 @@
+//! Built-in `ChannelAdapter` implementations (`Phase 1` + `Phase 2` Domestic + `Phase 3` International/Community).
+
+#[cfg(feature = "domestic")]
+pub mod dingtalk;
+#[cfg(feature = "international")]
+pub mod discord;
+#[cfg(feature = "international")]
+pub mod email;
+#[cfg(feature = "domestic")]
+pub mod feishu;
+#[cfg(feature = "matrix")]
+pub mod matrix;
+#[cfg(feature = "international")]
+pub mod mattermost;
+pub mod mock;
+#[cfg(feature = "international")]
+pub mod msteams;
+#[cfg(feature = "domestic")]
+pub mod napcat;
+#[cfg(feature = "domestic")]
+pub mod qq;
+#[cfg(feature = "international")]
+pub mod slack;
+#[cfg(feature = "international")]
+pub mod telegram;
+pub mod webhook;
+#[cfg(feature = "domestic")]
+pub mod wecom;
+#[cfg(feature = "domestic")]
+pub mod weixin;
+#[cfg(feature = "international")]
+pub mod whatsapp;
+#[cfg(feature = "international")]
+pub mod zulip;

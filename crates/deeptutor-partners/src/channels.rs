@@ -69,7 +69,7 @@ pub fn all_channel_schemas() -> Map<String, Value> {
         (
             "discord",
             "Discord",
-            json!({"enabled": false, "token": "", "allow_from": [], "gateway_url": "wss://gateway.discord.gg/?v=10&encoding=json"}),
+            json!({"enabled": false, "token": "", "allow_from": [], "gateway_url": "wss://gateway.discord.gg/?v=10&encoding=json", "intents": 37377, "group_policy": "mention"}),
             &["token"],
             json!({
                 "type": "object",
@@ -77,14 +77,16 @@ pub fn all_channel_schemas() -> Map<String, Value> {
                     "enabled": {"type": "boolean", "default": false},
                     "token": {"type": "string", "title": "Bot Token"},
                     "allow_from": {"type": "array", "items": {"type": "string"}, "default": []},
-                    "gateway_url": {"type": "string"}
+                    "gateway_url": {"type": "string"},
+                    "intents": {"type": "integer", "default": 37377},
+                    "group_policy": {"type": "string", "enum": ["mention", "open"], "default": "mention"}
                 }
             }),
         ),
         (
             "slack",
             "Slack",
-            json!({"enabled": false, "bot_token": "", "app_token": "", "signing_secret": "", "allow_from": []}),
+            json!({"enabled": false, "bot_token": "", "app_token": "", "signing_secret": "", "reply_in_thread": true, "group_policy": "mention", "allow_from": []}),
             &["bot_token", "app_token", "signing_secret"],
             json!({
                 "type": "object",
@@ -93,6 +95,8 @@ pub fn all_channel_schemas() -> Map<String, Value> {
                     "bot_token": {"type": "string", "title": "Bot User OAuth Token"},
                     "app_token": {"type": "string", "title": "App-Level Token"},
                     "signing_secret": {"type": "string", "title": "Signing Secret"},
+                    "reply_in_thread": {"type": "boolean", "default": true},
+                    "group_policy": {"type": "string", "enum": ["mention", "open"], "default": "mention"},
                     "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }
             }),
@@ -100,7 +104,7 @@ pub fn all_channel_schemas() -> Map<String, Value> {
         (
             "zulip",
             "Zulip",
-            json!({"enabled": false, "site": "", "email": "", "api_key": "", "streams": []}),
+            json!({"enabled": false, "site": "", "email": "", "api_key": "", "group_policy": "mention", "streams": [], "allow_from": []}),
             &["api_key"],
             json!({
                 "type": "object",
@@ -109,21 +113,27 @@ pub fn all_channel_schemas() -> Map<String, Value> {
                     "site": {"type": "string"},
                     "email": {"type": "string"},
                     "api_key": {"type": "string"},
-                    "streams": {"type": "array", "items": {"type": "string"}, "default": []}
+                    "group_policy": {"type": "string", "enum": ["mention", "open"], "default": "mention"},
+                    "streams": {"type": "array", "items": {"type": "string"}, "default": []},
+                    "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }
             }),
         ),
         (
             "mattermost",
             "Mattermost",
-            json!({"enabled": false, "url": "", "token": "", "allow_from": []}),
-            &["token"],
+            json!({"enabled": false, "server_url": "", "url": "", "bot_token": "", "token": "", "group_policy": "mention", "reply_in_thread": true, "allow_from": []}),
+            &["bot_token", "token"],
             json!({
                 "type": "object",
                 "properties": {
                     "enabled": {"type": "boolean", "default": false},
+                    "server_url": {"type": "string", "title": "Server URL"},
                     "url": {"type": "string"},
+                    "bot_token": {"type": "string", "title": "Bot Token"},
                     "token": {"type": "string"},
+                    "group_policy": {"type": "string", "enum": ["mention", "open"], "default": "mention"},
+                    "reply_in_thread": {"type": "boolean", "default": true},
                     "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }
             }),
@@ -131,7 +141,7 @@ pub fn all_channel_schemas() -> Map<String, Value> {
         (
             "msteams",
             "Microsoft Teams",
-            json!({"enabled": false, "app_id": "", "app_password": "", "webhook_url": ""}),
+            json!({"enabled": false, "app_id": "", "app_password": "", "tenant_id": "", "webhook_url": "", "allow_from": []}),
             &["app_password"],
             json!({
                 "type": "object",
@@ -139,7 +149,9 @@ pub fn all_channel_schemas() -> Map<String, Value> {
                     "enabled": {"type": "boolean", "default": false},
                     "app_id": {"type": "string"},
                     "app_password": {"type": "string"},
-                    "webhook_url": {"type": "string"}
+                    "tenant_id": {"type": "string"},
+                    "webhook_url": {"type": "string"},
+                    "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }
             }),
         ),
@@ -161,18 +173,43 @@ pub fn all_channel_schemas() -> Map<String, Value> {
         (
             "email",
             "Email (IMAP/SMTP)",
-            json!({"enabled": false, "imap_host": "", "imap_user": "", "imap_password": "", "smtp_host": "", "smtp_user": "", "smtp_password": ""}),
+            json!({"enabled": false, "consent_granted": false, "imap_host": "", "imap_port": 993, "imap_use_ssl": true, "imap_user": "", "imap_password": "", "smtp_host": "", "smtp_port": 587, "smtp_use_tls": true, "smtp_use_ssl": false, "smtp_user": "", "smtp_password": "", "from_address": "", "poll_interval_seconds": 30, "allow_from": []}),
             &["imap_password", "smtp_password"],
             json!({
                 "type": "object",
                 "properties": {
                     "enabled": {"type": "boolean", "default": false},
+                    "consent_granted": {"type": "boolean", "default": false},
                     "imap_host": {"type": "string"},
+                    "imap_port": {"type": "integer", "default": 993},
+                    "imap_use_ssl": {"type": "boolean", "default": true},
                     "imap_user": {"type": "string"},
                     "imap_password": {"type": "string"},
                     "smtp_host": {"type": "string"},
+                    "smtp_port": {"type": "integer", "default": 587},
+                    "smtp_use_tls": {"type": "boolean", "default": true},
+                    "smtp_use_ssl": {"type": "boolean", "default": false},
                     "smtp_user": {"type": "string"},
-                    "smtp_password": {"type": "string"}
+                    "smtp_password": {"type": "string"},
+                    "from_address": {"type": "string"},
+                    "poll_interval_seconds": {"type": "integer", "default": 30},
+                    "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
+                }
+            }),
+        ),
+        (
+            "napcat",
+            "QQ (NapCat / OneBot v11)",
+            json!({"enabled": false, "ws_url": "ws://127.0.0.1:3001", "access_token": "", "group_policy": "mention", "allow_from": []}),
+            &["access_token"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "default": false},
+                    "ws_url": {"type": "string", "title": "OneBot v11 WebSocket URL"},
+                    "access_token": {"type": "string", "title": "Access Token"},
+                    "group_policy": {"type": "string", "enum": ["mention", "open"], "default": "mention"},
+                    "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }
             }),
         ),
@@ -281,12 +318,30 @@ impl ChannelClient {
         chat_id: &str,
         text: &str,
     ) -> Result<OutboundReceipt, PartnerError> {
+        self.telegram_send_message_with_reply(api_base, bot_token, chat_id, text, None)
+            .await
+    }
+
+    pub async fn telegram_send_message_with_reply(
+        &self,
+        api_base: &str,
+        bot_token: &str,
+        chat_id: &str,
+        text: &str,
+        reply_to_message_id: Option<&str>,
+    ) -> Result<OutboundReceipt, PartnerError> {
         let base = api_base.trim_end_matches('/');
         let url = format!("{base}/bot{bot_token}/sendMessage");
+        let mut body = json!({ "chat_id": chat_id, "text": text });
+        if let Some(reply_id) = reply_to_message_id
+            && let Ok(mid) = reply_id.trim().parse::<i64>()
+        {
+            body["reply_to_message_id"] = json!(mid);
+        }
         let resp: Value = self
             .http
             .post(&url)
-            .json(&json!({ "chat_id": chat_id, "text": text }))
+            .json(&body)
             .send()
             .await?
             .json()
@@ -301,6 +356,41 @@ impl ChannelClient {
             ok: true,
             external_message_id: resp["result"]["message_id"].to_string(),
         })
+    }
+
+    pub async fn telegram_edit_message_text(
+        &self,
+        api_base: &str,
+        bot_token: &str,
+        chat_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<(), PartnerError> {
+        let base = api_base.trim_end_matches('/');
+        let url = format!("{base}/bot{bot_token}/editMessageText");
+        let msg_id_val = message_id
+            .trim()
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(message_id.to_string()));
+        let resp: Value = self
+            .http
+            .post(&url)
+            .json(&json!({
+                "chat_id": chat_id,
+                "message_id": msg_id_val,
+                "text": text,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(PartnerError::Channel(format!(
+                "Telegram editMessageText failed: {resp}"
+            )));
+        }
+        Ok(())
     }
 
     /// Long-poll Telegram `getUpdates`, returning `(updates, next_offset)`.
@@ -669,7 +759,7 @@ impl ChannelClient {
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -689,7 +779,7 @@ mod tests {
 
     #[tokio::test]
     async fn exercises_m11_telegram_discord_slack_zulip_mattermost_and_hmac() {
-        assert_eq!(all_channel_schemas().len(), 16);
+        assert_eq!(all_channel_schemas().len(), 17);
 
         let app = Router::new()
             .route(

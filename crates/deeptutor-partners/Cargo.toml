@@ -3,23 +3,39 @@ name = "deeptutor-partners"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Native Rust M-11 International & Community IM channels (Telegram, Discord, Slack, Zulip, Mattermost, Webhook) and Partner YAML config/soul store for DeepTutor"
+description = "Native Rust multi-channel IM runtime, 17 adapters (Feishu, DingTalk, WeCom, Weixin, QQ, Telegram, Discord, Slack, Matrix, Mattermost, Zulip, NapCat, MS Teams, Email, WhatsApp, Webhook, Mock), and Partner YAML config/soul store for DeepTutor"
+
+[features]
+default = ["domestic", "international", "matrix"]
+domestic = []
+international = []
+matrix = []
 
 [dependencies]
+aes = "0.8"
 base64 = "0.22"
+cbc = "0.1"
 deeptutor-config = { path = "../deeptutor-config" }
+futures-util = "0.3"
 hmac = "0.12"
+rand = "0.8"
 reqwest = { version = "0.12.4", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }
+webpki-roots = "0.26"
 
 [dev-dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

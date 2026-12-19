@@ -23,7 +23,7 @@ pub fn domestic_channel_schemas() -> Map<String, Value> {
         (
             "feishu",
             "Feishu / Lark (飞书)",
-            json!({"enabled": false, "app_id": "", "app_secret": "", "encrypt_key": "", "verification_token": "", "allow_from": []}),
+            json!({"enabled": false, "app_id": "", "app_secret": "", "domain": "feishu", "encrypt_key": "", "verification_token": "", "reply_in_thread": true, "streaming": true, "allow_from": []}),
             &["app_secret", "encrypt_key", "verification_token"],
             json!({
                 "type": "object",
@@ -31,8 +31,11 @@ pub fn domestic_channel_schemas() -> Map<String, Value> {
                     "enabled": {"type": "boolean", "default": false},
                     "app_id": {"type": "string", "title": "App ID"},
                     "app_secret": {"type": "string", "title": "App Secret"},
+                    "domain": {"type": "string", "enum": ["feishu", "lark"], "default": "feishu"},
                     "encrypt_key": {"type": "string", "title": "Encrypt Key"},
                     "verification_token": {"type": "string", "title": "Verification Token"},
+                    "reply_in_thread": {"type": "boolean", "default": true},
+                    "streaming": {"type": "boolean", "default": true},
                     "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }
             }),
@@ -57,17 +60,19 @@ pub fn domestic_channel_schemas() -> Map<String, Value> {
         (
             "wecom",
             "WeCom (企业微信)",
-            json!({"enabled": false, "corp_id": "", "agent_id": "", "secret": "", "token": "", "encoding_aes_key": "", "allow_from": []}),
+            json!({"enabled": false, "bot_id": "", "corp_id": "", "agent_id": "", "secret": "", "token": "", "encoding_aes_key": "", "welcome_message": "", "allow_from": []}),
             &["secret", "token", "encoding_aes_key"],
             json!({
                 "type": "object",
                 "properties": {
                     "enabled": {"type": "boolean", "default": false},
-                    "corp_id": {"type": "string"},
-                    "agent_id": {"type": "string"},
-                    "secret": {"type": "string"},
+                    "bot_id": {"type": "string", "title": "AI Bot ID (WebSocket Long Connection)"},
+                    "corp_id": {"type": "string", "title": "Corp ID (Self-Built App)"},
+                    "agent_id": {"type": "string", "title": "Agent ID"},
+                    "secret": {"type": "string", "title": "Bot Secret / App Secret"},
                     "token": {"type": "string"},
                     "encoding_aes_key": {"type": "string"},
+                    "welcome_message": {"type": "string"},
                     "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }
             }),
@@ -75,7 +80,7 @@ pub fn domestic_channel_schemas() -> Map<String, Value> {
         (
             "qq",
             "QQ Bot",
-            json!({"enabled": false, "app_id": "", "secret": "", "sandbox": false, "allow_from": []}),
+            json!({"enabled": false, "app_id": "", "secret": "", "sandbox": false, "msg_format": "plain", "allow_from": []}),
             &["secret"],
             json!({
                 "type": "object",
@@ -84,6 +89,7 @@ pub fn domestic_channel_schemas() -> Map<String, Value> {
                     "app_id": {"type": "string"},
                     "secret": {"type": "string"},
                     "sandbox": {"type": "boolean", "default": false},
+                    "msg_format": {"type": "string", "enum": ["plain", "markdown"], "default": "plain"},
                     "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }
             }),
@@ -91,13 +97,15 @@ pub fn domestic_channel_schemas() -> Map<String, Value> {
         (
             "weixin",
             "WeChat (个人微信 QR)",
-            json!({"enabled": false, "bot_token": "", "bridge_url": "", "allow_from": []}),
+            json!({"enabled": false, "bot_token": "", "base_url": "https://ilinkai.weixin.qq.com", "route_tag": "", "bridge_url": "", "allow_from": []}),
             &["bot_token"],
             json!({
                 "type": "object",
                 "properties": {
                     "enabled": {"type": "boolean", "default": false},
-                    "bot_token": {"type": "string"},
+                    "bot_token": {"type": "string", "title": "iLink Bot Token (auto-filled after QR scan)"},
+                    "base_url": {"type": "string", "default": "https://ilinkai.weixin.qq.com"},
+                    "route_tag": {"type": "string"},
                     "bridge_url": {"type": "string"},
                     "allow_from": {"type": "array", "items": {"type": "string"}, "default": []}
                 }

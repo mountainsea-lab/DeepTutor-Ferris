@@ -3974,7 +3974,7 @@ async fn handles_phase35_native_partners_crud_souls_secret_masking_and_channel_s
     let server = start_front_door(dead_upstream, paths).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. Channel schema returns all 16 native channels (10 M-11 + 5 M-09 domestic + 1 M-10 Matrix)
+    // 1. Channel schema returns all 17 native channels (11 M-11/OneBot + 5 M-09 domestic + 1 M-10 Matrix)
     let schemas: Value = client
         .get(format!("http://{server}/api/partners/channels/schema"))
         .send()
@@ -3984,9 +3984,10 @@ async fn handles_phase35_native_partners_crud_souls_secret_masking_and_channel_s
         .await
         .unwrap();
     let ch_map = schemas["channels"].as_object().unwrap();
-    assert_eq!(ch_map.len(), 16);
+    assert_eq!(ch_map.len(), 17);
     for ch in [
         "telegram", "discord", "slack", "feishu", "dingtalk", "wecom", "qq", "weixin", "matrix",
+        "napcat",
     ] {
         assert!(ch_map.contains_key(ch), "missing channel schema {ch}");
     }
@@ -10353,4 +10354,669 @@ async fn handles_phase6b_partner_supervisor_tools_skills_mcp_and_llm_memory_cons
         .await
         .unwrap();
     assert_eq!(run_res["status"], "completed");
+}
+
+#[tokio::test]
+async fn standalone_chat_ws_workspace_llm_options_and_rejection_contract() {
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(dir.path());
+    let app = build_app_with_paths(Original::standalone_rust(), paths.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Standalone workspace-scoped /ws connects natively (no 501) and returns
+    //    terminal `start_turn_rejected` when no LLM is configured.
+    let (mut ws, _) = connect_async(format!("ws://{server}/ws?dt_workspace=ws_demo"))
+        .await
+        .expect("standalone /ws?dt_workspace= should upgrade natively");
+    ws.send(TungMsg::Text(
+        json!({ "type": "ping", "protocol_version": "2.0" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let pong_txt = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let pong: Value = serde_json::from_str(&pong_txt).unwrap();
+    assert_eq!(pong["type"], "pong");
+
+    ws.send(TungMsg::Text(
+        json!({
+            "type": "start_turn",
+            "protocol_version": "2.0",
+            "content": "hi",
+            "capability": "chat",
+            "knowledge_bases": null,
+            "config": null,
+            "workspace_id": "ws_demo",
+            "persona": "tutor",
+            "memory_references": ["recent"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let rej_txt = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let rej: Value = serde_json::from_str(&rej_txt).unwrap();
+    assert_eq!(rej["type"], "protocol_error");
+    assert_eq!(rej["error_code"], "start_turn_rejected");
+    let _ = ws.close(None).await;
+
+    // 2. GET /api/settings/llm-options returns `active` and frontend LLMOption fields
+    //    even when `active_profile_id` is empty and credentials live on `connections[]`.
+    let settings_dir = paths.settings_dir();
+    fs::create_dir_all(&settings_dir).unwrap();
+    fs::write(
+        settings_dir.join("model_catalog.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 2,
+            "connections": [{
+                "id": "conn-1",
+                "name": "My Custom Provider",
+                "provider": "custom",
+                "base_url": "https://example.invalid/v1",
+                "api_key": "sk-test",
+                "api_format": "auto"
+            }],
+            "services": {
+                "llm": {
+                    "active_profile_id": "",
+                    "active_model_id": "",
+                    "profiles": [{
+                        "id": "prof-1",
+                        "name": "Custom LLM",
+                        "binding": "custom",
+                        "provider_ref": { "binding": "custom", "connection_id": "conn-1" },
+                        "models": [{
+                            "id": "mod-1",
+                            "model": "gpt-5.6-sol",
+                            "name": "GPT 5.6 Sol",
+                            "provider_ref": { "binding": "custom", "connection_id": "conn-1" }
+                        }]
+                    }]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let llm_opts: Value = client
+        .get(format!("http://{server}/api/settings/llm-options"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(llm_opts["active"]["profile_id"], "prof-1");
+    assert_eq!(llm_opts["active"]["model_id"], "mod-1");
+    assert_eq!(llm_opts["options"][0]["provider"], "custom");
+    assert_eq!(
+        llm_opts["options"][0]["provider_label"],
+        "My Custom Provider"
+    );
+    assert_eq!(llm_opts["options"][0]["model_name"], "GPT 5.6 Sol");
+    assert_eq!(llm_opts["options"][0]["is_active_default"], true);
+}
+
+#[tokio::test]
+async fn kb_multimodal_parsing_llm_graph_communities_and_edgequake_e2e() {
+    // 1. Mock external Docling Serve + OpenAI-compatible LLM + EdgeQuake GraphRAG backend
+    let mock_services = Router::new()
+        .route(
+            "/docling/health",
+            get(|| async { axum::Json(json!({ "status": "ok" })) }),
+        )
+        .route(
+            "/docling/v1/convert/file",
+            post(|| async {
+                axum::Json(json!({
+                    "document": {
+                        "md_content": "# 第三章 傅里叶分析\n\n## 3.1 傅里叶变换\n\n傅里叶变换把时域信号映射到频域：\n\n$$\n\\hat{f}(\\omega) = \\int_{-\\infty}^{\\infty} f(t) e^{-i\\omega t}\\,dt\n$$\n\n帕塞瓦尔恒等式表明时域能量与频域能量守恒：\n\n| 性质 | 表达式 |\n| --- | --- |\n| 能量守恒 | $\\int |f(t)|^2 dt = \\frac{1}{2\\pi}\\int |\\hat{f}(\\omega)|^2 d\\omega$ |\n"
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/llm/v1/chat/completions",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                let content = if sys.contains("community report") {
+                    json!({
+                        "title": "傅里叶分析与能量守恒",
+                        "summary": "涵盖傅里叶变换（Fourier Transform）及其能量守恒结论帕塞瓦尔恒等式。"
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "entities": [
+                            {
+                                "name": "傅里叶变换",
+                                "type": "formula",
+                                "description": "将时域信号映射到频域的积分变换",
+                                "aliases": ["Fourier Transform"]
+                            },
+                            {
+                                "name": "帕塞瓦尔恒等式",
+                                "type": "theorem",
+                                "description": "时域能量与频域能量守恒定理",
+                                "aliases": ["Parseval Identity"]
+                            }
+                        ],
+                        "relationships": [
+                            {
+                                "source": "帕塞瓦尔恒等式",
+                                "target": "傅里叶变换",
+                                "type": "depends_on",
+                                "description": "由傅里叶变换酉性推导",
+                                "weight": 0.95
+                            }
+                        ]
+                    })
+                    .to_string()
+                };
+                axum::Json(json!({
+                    "choices": [{ "message": { "content": content } }]
+                }))
+            }),
+        )
+        .route(
+            "/edgequake/api/v1/health",
+            get(|| async { axum::Json(json!({ "status": "ok", "engine": "edgequake" })) }),
+        )
+        .route(
+            "/edgequake/api/v1/query",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                let mode = body["mode"].as_str().unwrap_or("hybrid");
+                axum::Json(json!({
+                    "answer": format!("EdgeQuake({mode}): 傅里叶变换与帕塞瓦尔恒等式"),
+                    "sources": [{
+                        "id": "eq_1",
+                        "document_id": "doc_1",
+                        "file_path": "ch3.pdf.md",
+                        "score": 0.96,
+                        "snippet": "$$\\hat{f}(\\omega)=\\int f(t)e^{-i\\omega t}dt$$"
+                    }],
+                    "entities": [{ "name": "傅里叶变换", "degree": 3, "chunk_count": 1 }],
+                    "relationships": [{ "source": "帕塞瓦尔恒等式", "target": "傅里叶变换", "weight": 2 }]
+                }))
+            }),
+        );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_services).await;
+    });
+
+    // 2. Start standalone DeepTutor Rust server with isolated home
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(dir.path());
+    let app = build_app_with_paths(Original::standalone_rust(), paths.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 3. Configure Docling parser via Settings API and verify `vlm` + `xberg` listed
+    let put_dp: Value = client
+        .put(format!("http://{server}/api/settings/document-parsing"))
+        .json(&json!({
+            "engine": "docling",
+            "engines": {
+                "docling": {
+                    "api_base_url": format!("http://{mock_addr}/docling"),
+                    "do_ocr": true,
+                    "do_table_structure": true
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_dp["engine"], "docling");
+    let avail_ids: Vec<&str> = put_dp["available_engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert!(avail_ids.contains(&"vlm"));
+    assert!(avail_ids.contains(&"xberg"));
+
+    // 4. Create KB + upload textbook file -> verify Docling parsed cache & preview preserve LaTeX
+    let create_form = reqwest::multipart::Form::new()
+        .text("name", "physics_tb")
+        .part(
+            "files",
+            reqwest::multipart::Part::bytes(b"%PDF-1.4 scanned-placeholder".to_vec())
+                .file_name("ch3.pdf"),
+        );
+    let created: Value = client
+        .post(format!("http://{server}/api/knowledge-bases"))
+        .multipart(create_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["name"], "physics_tb");
+    assert!(
+        created["parsing"][0]["engine"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("docling")
+    );
+
+    // Verify KB detail returns ISO-8601 string timestamps (not raw floats that crash
+    // `parseKnowledgeTimestamp` in `KbSettingsSection`) and `statistics.rag_provider`.
+    let kb_detail: Value = client
+        .get(format!("http://{server}/api/knowledge-bases/physics_tb"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        kb_detail["metadata"]["created_at"]
+            .as_str()
+            .is_some_and(|s| s.contains('T') && s.ends_with('Z'))
+    );
+    assert!(
+        kb_detail["metadata"]["last_updated"]
+            .as_str()
+            .is_some_and(|s| s.contains('T') && s.ends_with('Z'))
+    );
+    assert!(kb_detail["statistics"]["rag_provider"].as_str().is_some());
+
+    let preview: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/physics_tb/file-preview-text/ch3.pdf"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        preview["parser_engine"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("docling")
+    );
+    assert!(
+        preview["text"]
+            .as_str()
+            .unwrap()
+            .contains("\\hat{f}(\\omega)")
+    );
+
+    // 5. Configure active LLM in model_catalog.json and trigger KB reindex -> LLM Knowledge Graph + communities
+    fs::create_dir_all(paths.settings_dir()).unwrap();
+    fs::write(
+        paths.settings_dir().join("model_catalog.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 2,
+            "connections": [{
+                "id": "conn-mock",
+                "base_url": format!("http://{mock_addr}/llm/v1"),
+                "api_key": "sk-mock"
+            }],
+            "services": {
+                "llm": {
+                    "active_profile_id": "p1",
+                    "active_model_id": "m1",
+                    "profiles": [{
+                        "id": "p1",
+                        "binding": "openai",
+                        "connection_id": "conn-mock",
+                        "models": [{ "id": "m1", "model": "qwen3-32b" }]
+                    }]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let reindex: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/physics_tb/reindex"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reindex["ok"], true);
+    assert_eq!(reindex["graph_engine"], "llm_petgraph");
+    assert!(reindex["communities"].as_u64().unwrap() >= 1);
+
+    // Verify `GET /indexing-run` returns `{ run: { state, phase, documents, ... } }` so
+    // `KbIndexingRun.tsx` never stalls on "Loading...", and `statistics.index_versions` is populated.
+    let run_info: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/physics_tb/indexing-run"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_info["run"]["state"], "completed");
+    assert_eq!(run_info["run"]["phase"], "completed");
+    assert!(run_info["run"]["documents"].is_object());
+
+    let kb_after: Value = client
+        .get(format!("http://{server}/api/knowledge-bases/physics_tb"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !kb_after["statistics"]["index_versions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let graph: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/physics_tb/graph"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(graph["build_engine"], "llm_petgraph");
+    assert!(graph["community_count"].as_u64().unwrap() >= 1);
+
+    // 6. LightRAG global search leverages persisted LLM graph aliases + community summaries
+    let global_search: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/physics_tb/search"
+        ))
+        .json(&json!({
+            "query": "Fourier Transform energy conservation",
+            "provider": "lightrag",
+            "mode": "global",
+            "top_k": 3
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !global_search["community_summaries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        global_search["answer_context"]
+            .as_str()
+            .unwrap()
+            .contains("帕塞瓦尔恒等式")
+    );
+
+    // 7. EdgeQuake probe + RAG providers + live `mix` mode search
+    let providers: Value = client
+        .get(format!("http://{server}/api/knowledge-bases/rag-providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        providers["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "edgequake")
+    );
+
+    let eq_probe: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/probe-edgequake"
+        ))
+        .json(&json!({ "base_url": format!("http://{mock_addr}/edgequake") }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(eq_probe["ok"], true);
+    assert_eq!(eq_probe["engine"], "edgequake");
+
+    let _: Value = client
+        .put(format!(
+            "http://{server}/api/knowledge-bases/rag-pipelines/edgequake/config"
+        ))
+        .json(&json!({
+            "base_url": format!("http://{mock_addr}/edgequake"),
+            "workspace_id": "physics_ws",
+            "use_vision": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let eq_search: Value = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/physics_tb/search"
+        ))
+        .json(&json!({
+            "query": "傅里叶变换",
+            "provider": "edgequake",
+            "mode": "mix",
+            "top_k": 3
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(eq_search["provider"], "edgequake");
+    assert_eq!(eq_search["engine"], "edgequake");
+    assert_eq!(eq_search["mode"], "mix");
+    assert!(
+        eq_search["answer_context"]
+            .as_str()
+            .unwrap()
+            .contains("EdgeQuake(mix)")
+    );
+}
+
+#[tokio::test]
+async fn settings_test_sse_streams_slow_llm_probe_until_completed() {
+    // Upstream mock LLM that takes 1.4s (exceeding the old 1.0s one-shot cutoff!)
+    // and streams an OpenAI SSE chat completion reply.
+    let slow_llm = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                sse,
+            )
+        }),
+    );
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, slow_llm).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths::with_home(dir.path());
+    fs::create_dir_all(paths.settings_dir()).unwrap();
+    fs::write(
+        paths.settings_dir().join("model_catalog.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 2,
+            "connections": [{
+                "id": "conn-slow",
+                "base_url": format!("http://{llm_addr}/v1"),
+                "api_key": "sk-real-secret"
+            }],
+            "services": {
+                "llm": {
+                    "active_profile_id": "prof-slow",
+                    "active_model_id": "mod-slow",
+                    "profiles": [{
+                        "id": "prof-slow",
+                        "binding": "custom",
+                        "provider_ref": { "binding": "custom", "connection_id": "conn-slow" },
+                        "models": [{
+                            "id": "mod-slow",
+                            "model": "gpt-5.6-sol",
+                            "name": "gpt-5.6-sol",
+                            "provider_ref": { "binding": "custom", "connection_id": "conn-slow" }
+                        }]
+                    }]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = build_app_with_paths(Original::standalone_rust(), paths);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let started: Value = client
+        .post(format!("http://{server}/api/settings/tests/llm/start"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+
+    let sse_resp = client
+        .get(format!(
+            "http://{server}/api/settings/tests/llm/{run_id}/events"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let body = sse_resp.text().await.unwrap();
+    assert!(body.contains("\"type\":\"started\""), "body={body}");
+    assert!(body.contains("\"type\":\"response\""), "body={body}");
+    assert!(body.contains("\"snippet\":\"OK\""), "body={body}");
+    assert!(body.contains("\"type\":\"completed\""), "body={body}");
+    assert!(body.contains("\"ok\":true"), "body={body}");
+
+    // Also verify KB preflight (`ok` + `checks[].key`), `model-options` (built-in offline
+    // embedding fallback), and `lightrag/model-options` (`active` + `options`) match `web/` contracts.
+    let preflight: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/rag-pipelines/rust_hybrid/preflight"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preflight["ok"], true);
+    assert!(preflight["checks"].as_array().unwrap().iter().all(|c| {
+        c["key"].as_str().is_some_and(|k| !k.is_empty())
+            && c["label"].as_str().is_some_and(|l| !l.is_empty())
+            && c["optional"].is_boolean()
+    }));
+
+    let model_opts: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/rag-pipelines/model-options?kinds=embedding"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !model_opts["embedding"]["options"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        model_opts["embedding"]["active"]["profile_id"],
+        "rust_builtin"
+    );
+
+    let lr_opts: Value = client
+        .get(format!(
+            "http://{server}/api/knowledge-bases/rag-pipelines/lightrag/model-options"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lr_opts["active"]["profile_id"], "prof-slow");
+    assert_eq!(lr_opts["options"][0]["model_id"], "mod-slow");
 }

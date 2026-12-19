@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use axum::Router;
 use axum::extract::{Path, Query, Request, State};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use deeptutor_core_routes::business_tail_routes::{
     GenerateFromNotebookRequest, GenerateFromReadingRequest, ImportFromBookRequest,
@@ -21,7 +22,7 @@ use deeptutor_core_routes::business_tail_routes::{
     subagents_sync_backend_handler, system_runtime_status_handler,
 };
 use deeptutor_core_routes::notebook_routes::AddRecordPayload;
-use deeptutor_core_routes::partners_runtime_routes::partner_inbound_webhook_handler;
+use deeptutor_core_routes::partners_runtime_routes::partner_inbound_webhook_handler_with_query;
 use deeptutor_core_routes::settings_advanced_routes::{
     CatalogServicePayload, CodexOAuthCompletePayload, CodexReasoningEffortPayload,
     DoclingRemoteTestPayload, DocumentParsingUpdatePayload, EngineNamePayload, JobCursorQuery,
@@ -66,6 +67,10 @@ use deeptutor_core_routes::workspace_auth_multiuser_tail_routes::{
     workspace_kb_preview_move_handler, workspace_migrate_root_handler,
     workspace_migrate_single_handler, workspace_system_snapshot_handler,
 };
+use deeptutor_runtime::llm_config::{
+    AdmissionDecision, check_native_admission_for_user, resolve_active_llm,
+};
+use deeptutor_runtime::protocol::StartTurnPayload;
 use serde_json::{Value, json};
 
 use crate::native_routes::{
@@ -594,7 +599,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/partners/{partner_id}/webhook/{channel}",
-            post(route_partner_inbound_webhook).fallback(proxy_unported_method),
+            get(route_partner_inbound_webhook)
+                .post(route_partner_inbound_webhook)
+                .fallback(proxy_unported_method),
         )
 }
 
@@ -1794,6 +1801,71 @@ async fn route_sessions_submission_replacement(
         Ok(p) => p,
         Err(r) => return r,
     };
+
+    // When an active LLM profile is configured and the replacement request is
+    // natively admissible, start the real turn on TurnCoordinator so the
+    // frontend's immediate `subscribe_turn` receives live events.
+    if let Ok(turn_payload) = serde_json::from_value::<StartTurnPayload>(payload.request.clone())
+        && let Some(llm) =
+            resolve_active_llm(&state.core.paths, turn_payload.llm_selection.as_ref())
+        && matches!(
+            check_native_admission_for_user(
+                &turn_payload,
+                Some(&llm),
+                &state.core.paths,
+                &user.id,
+                user.is_admin(),
+            ),
+            AdmissionDecision::NativeRust
+        )
+    {
+        let submission_id = turn_payload
+            .client_submission_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("sub-{}", payload.original_submission_id));
+        let capability = turn_payload
+            .capability
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "chat".to_string());
+        match state
+            .coordinator
+            .start_native_chat_turn(
+                state.core.paths.clone(),
+                user.id.clone(),
+                user.is_admin(),
+                turn_payload,
+                llm,
+            )
+            .await
+        {
+            Ok((sid, turn_id)) => {
+                return Json(serde_json::json!({
+                    "status": "started",
+                    "session_id": sid,
+                    "submission_id": submission_id,
+                    "turn": {
+                        "id": turn_id,
+                        "turn_id": turn_id,
+                        "session_id": sid,
+                        "capability": capability,
+                        "status": "running",
+                        "replaces_submission_id": payload.original_submission_id,
+                    }
+                }))
+                .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "detail": err })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     sessions_submission_replacement_handler(state.core.paths.clone(), user, payload).await
 }
 
@@ -1982,16 +2054,53 @@ async fn route_partner_inbound_webhook(
         return original::proxy(State(state.original), req).await;
     }
     let headers = req.headers().clone();
+    let query_map: std::collections::HashMap<String, String> = req
+        .uri()
+        .query()
+        .map(|q| {
+            q.split('&')
+                .filter_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    Some((k.to_string(), percent_decode_query(v)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let raw_body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
         .map(|b| b.to_vec())
         .unwrap_or_default();
-    partner_inbound_webhook_handler(
+    partner_inbound_webhook_handler_with_query(
         state.core.paths.clone(),
         partner_id,
         channel,
         headers,
+        query_map,
         raw_body,
     )
     .await
+}
+
+fn percent_decode_query(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

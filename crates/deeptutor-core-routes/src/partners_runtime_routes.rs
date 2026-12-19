@@ -63,52 +63,127 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use deeptutor_auth::CurrentUser;
 use deeptutor_config::{RuntimePaths, USER_TOGGLEABLE_TOOL_NAMES};
-use deeptutor_partners::channels::{ChannelClient, SlackEventOutcome};
+use deeptutor_partners::adapter::{BoxFuture, ChannelAdapter, WebhookOutcome};
+use deeptutor_partners::adapters::dingtalk::DingTalkAdapter;
+use deeptutor_partners::adapters::feishu::FeishuAdapter;
+use deeptutor_partners::adapters::msteams::MsTeamsAdapter;
+use deeptutor_partners::adapters::slack::SlackAdapter;
+use deeptutor_partners::adapters::webhook::WebhookAdapter;
+use deeptutor_partners::adapters::wecom::WeComAdapter;
+use deeptutor_partners::adapters::weixin::{WeixinQrClient, WeixinQrOutcome};
+use deeptutor_partners::bus::PublishOutcome;
 use deeptutor_partners::config::{PartnerConfig, PartnerStore};
-use deeptutor_partners::domestic::{DomesticImClient, FeishuEventOutcome};
-use deeptutor_partners::matrix::MatrixClient;
+use deeptutor_partners::protocol::{ChannelAccountConfig, InboundMessage, OutboundMessage};
+use deeptutor_partners::router::{
+    BuiltInCommand, OrchestratorCallback, is_sender_allowed, parse_builtin_command,
+};
+use deeptutor_partners::runtime::ChannelSupervisor;
 use deeptutor_runtime::{ChatMessage, complete_text, resolve_active_llm};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-// ── Phase 6B In-Process Tokio PartnerSupervisor ──────────────────────────
+// ── Phase 1 Unified Multi-Channel Partner Supervisor ─────────────────────
 
-#[derive(Clone)]
-struct RunningPartnerHandle {
-    cancel: CancellationToken,
-    channels: Vec<String>,
-    messages_processed: Arc<Mutex<u64>>,
+fn partner_supervisor() -> &'static ChannelSupervisor {
+    static SUP: OnceLock<ChannelSupervisor> = OnceLock::new();
+    SUP.get_or_init(ChannelSupervisor::with_defaults)
 }
 
-fn partner_supervisor() -> &'static Arc<Mutex<HashMap<String, RunningPartnerHandle>>> {
-    static SUP: OnceLock<Arc<Mutex<HashMap<String, RunningPartnerHandle>>>> = OnceLock::new();
-    SUP.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+struct CorePartnerOrchestrator {
+    paths: RuntimePaths,
+    partner_id: String,
+    cfg: PartnerConfig,
+}
+
+impl OrchestratorCallback for CorePartnerOrchestrator {
+    fn handle_inbound(
+        &self,
+        msg: InboundMessage,
+    ) -> BoxFuture<'_, Result<String, deeptutor_partners::PartnerError>> {
+        Box::pin(async move {
+            Ok(run_partner_reply(&self.paths, &self.partner_id, &self.cfg, &msg.text()).await)
+        })
+    }
+
+    fn handle_command(
+        &self,
+        cmd: BuiltInCommand,
+        msg: &InboundMessage,
+    ) -> BoxFuture<'_, Option<String>> {
+        let session_key = msg.session_key();
+        let channel_id = msg.channel_id.clone();
+        Box::pin(async move {
+            match cmd {
+                BuiltInCommand::Status => {
+                    let snap = partner_supervisor().status_snapshot(&self.partner_id);
+                    let reply = if let Some(s) = snap {
+                        let active: Vec<String> = s
+                            .channels
+                            .iter()
+                            .filter(|(_, h)| h.enabled)
+                            .map(|(k, h)| format!("{k}({:?})", h.state))
+                            .collect();
+                        format!(
+                            "Partner `{}` running={} processed={} dead_letters={} channels=[{}]",
+                            self.cfg.name,
+                            s.running,
+                            s.messages_processed,
+                            s.dead_letter_count,
+                            active.join(", ")
+                        )
+                    } else {
+                        cmd.default_reply(&self.partner_id, &session_key, &channel_id)
+                    };
+                    Some(reply)
+                }
+                BuiltInCommand::Soul => {
+                    let soul = fs::read_to_string(
+                        partner_dir(&self.paths, &self.partner_id).join("SOUL.md"),
+                    )
+                    .unwrap_or_default();
+                    let preview: String = soul.trim().chars().take(600).collect();
+                    if preview.is_empty() {
+                        Some(format!(
+                            "Partner `{}` is using the default learning partner persona.",
+                            self.cfg.name
+                        ))
+                    } else {
+                        Some(preview)
+                    }
+                }
+                _ => None,
+            }
+        })
+    }
+
+    fn on_turn_completed(&self, msg: &InboundMessage, reply: &str) -> BoxFuture<'_, ()> {
+        let session_key = msg.session_key();
+        let prompt = msg.text();
+        let reply_owned = reply.to_string();
+        Box::pin(async move {
+            record_partner_turn(
+                &self.paths,
+                &self.partner_id,
+                &session_key,
+                &prompt,
+                &reply_owned,
+            );
+        })
+    }
 }
 
 fn stop_partner_tasks(partner_id: &str) -> usize {
-    let removed = {
-        let mut map = partner_supervisor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.remove(partner_id)
-    };
-    if let Some(handle) = removed {
-        handle.cancel.cancel();
-        handle.channels.len()
-    } else {
-        0
-    }
+    partner_supervisor().stop_partner(partner_id)
 }
 
 fn spawn_partner_supervisor(
@@ -116,204 +191,50 @@ fn spawn_partner_supervisor(
     partner_id: String,
     cfg: PartnerConfig,
 ) -> Vec<String> {
-    stop_partner_tasks(&partner_id);
-    let cancel = CancellationToken::new();
-    let counter = Arc::new(Mutex::new(0u64));
-    let mut spawned_channels = Vec::new();
-
-    for (ch_name, ch_cfg) in &cfg.channels {
-        let enabled = ch_cfg
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !enabled {
-            continue;
-        }
-        spawned_channels.push(ch_name.clone());
-
-        if ch_name == "telegram" {
-            let token = ch_cfg
-                .get("token")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let api_base = ch_cfg
-                .get("api_base")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("https://api.telegram.org")
-                .to_string();
-            if !token.is_empty() {
-                let bg_paths = paths.clone();
-                let bg_pid = partner_id.clone();
-                let bg_cfg = cfg.clone();
-                let bg_cancel = cancel.clone();
-                let bg_counter = counter.clone();
-                tokio::spawn(async move {
-                    let Ok(client) = ChannelClient::new() else {
-                        return;
-                    };
-                    let mut offset: Option<i64> = None;
-                    loop {
-                        if bg_cancel.is_cancelled() {
-                            break;
-                        }
-                        let poll = tokio::select! {
-                            () = bg_cancel.cancelled() => break,
-                            res = client.telegram_get_updates(&api_base, &token, offset, 5) => res,
-                        };
-                        match poll {
-                            Ok((updates, next_off)) => {
-                                offset = next_off;
-                                for (_uid, msg) in updates {
-                                    let reply =
-                                        run_partner_reply(&bg_paths, &bg_pid, &bg_cfg, &msg.text)
-                                            .await;
-                                    let _ = client
-                                        .telegram_send_message(
-                                            &api_base,
-                                            &token,
-                                            &msg.chat_id,
-                                            &reply,
-                                        )
-                                        .await;
-                                    let session_key = format!("telegram:{}", msg.chat_id);
-                                    record_partner_turn(
-                                        &bg_paths,
-                                        &bg_pid,
-                                        &session_key,
-                                        &msg.text,
-                                        &reply,
-                                    );
-                                    if let Ok(mut c) = bg_counter.lock() {
-                                        *c += 1;
-                                    }
-                                }
-                                tokio::select! {
-                                    () = bg_cancel.cancelled() => break,
-                                    () = tokio::time::sleep(Duration::from_millis(120)) => {}
-                                }
-                            }
-                            Err(_) => {
-                                tokio::select! {
-                                    () = bg_cancel.cancelled() => break,
-                                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        } else if ch_name == "matrix" {
-            let homeserver = ch_cfg
-                .get("homeserver")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let access_token = ch_cfg
-                .get("access_token")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let user_id = ch_cfg
-                .get("user_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !homeserver.is_empty() && !access_token.is_empty() {
-                let bg_paths = paths.clone();
-                let bg_pid = partner_id.clone();
-                let bg_cfg = cfg.clone();
-                let bg_cancel = cancel.clone();
-                let bg_counter = counter.clone();
-                tokio::spawn(async move {
-                    let Ok(client) = MatrixClient::new(&homeserver, &access_token, &user_id) else {
-                        return;
-                    };
-                    let mut since: Option<String> = None;
-                    loop {
-                        if bg_cancel.is_cancelled() {
-                            break;
-                        }
-                        let sync = tokio::select! {
-                            () = bg_cancel.cancelled() => break,
-                            res = client.sync_once(since.as_deref(), 5_000) => res,
-                        };
-                        match sync {
-                            Ok(batch) => {
-                                if !batch.next_batch.is_empty() {
-                                    since = Some(batch.next_batch);
-                                }
-                                for msg in batch.messages {
-                                    let reply =
-                                        run_partner_reply(&bg_paths, &bg_pid, &bg_cfg, &msg.text)
-                                            .await;
-                                    let _ =
-                                        client.send_room_message(&msg.chat_id, &reply, None).await;
-                                    let session_key = format!("matrix:{}", msg.chat_id);
-                                    record_partner_turn(
-                                        &bg_paths,
-                                        &bg_pid,
-                                        &session_key,
-                                        &msg.text,
-                                        &reply,
-                                    );
-                                    if let Ok(mut c) = bg_counter.lock() {
-                                        *c += 1;
-                                    }
-                                }
-                                tokio::select! {
-                                    () = bg_cancel.cancelled() => break,
-                                    () = tokio::time::sleep(Duration::from_millis(120)) => {}
-                                }
-                            }
-                            Err(_) => {
-                                tokio::select! {
-                                    () = bg_cancel.cancelled() => break,
-                                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    let mut map = partner_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    map.insert(
-        partner_id,
-        RunningPartnerHandle {
-            cancel,
-            channels: spawned_channels.clone(),
-            messages_processed: counter,
-        },
-    );
-    spawned_channels
+    let configs: Vec<ChannelAccountConfig> = cfg
+        .channels
+        .iter()
+        .map(|(ch_name, ch_cfg)| {
+            ChannelAccountConfig::from_partner_channel(&partner_id, ch_name, ch_cfg.clone())
+        })
+        .collect();
+    let orchestrator = Arc::new(CorePartnerOrchestrator {
+        paths,
+        partner_id: partner_id.clone(),
+        cfg,
+    });
+    partner_supervisor().start_partner(partner_id, configs, orchestrator)
 }
 
-fn verify_simple_hmac_hex(secret: &str, body: &[u8], provided: &str) -> bool {
-    let clean = provided
-        .trim()
-        .strip_prefix("sha256=")
-        .unwrap_or(provided.trim());
-    let mut h = Sha256::new();
-    h.update(secret.as_bytes());
-    h.update(b":");
-    h.update(body);
-    let expected = h
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    expected.eq_ignore_ascii_case(clean)
+fn header_map_to_string_map(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for (k, v) in headers {
+        if let Ok(s) = v.to_str() {
+            out.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+        }
+    }
+    out
+}
+
+async fn resolve_webhook_reply(
+    paths: &RuntimePaths,
+    partner_id: &str,
+    cfg: &PartnerConfig,
+    msg: &InboundMessage,
+) -> String {
+    let orch = CorePartnerOrchestrator {
+        paths: paths.clone(),
+        partner_id: partner_id.to_string(),
+        cfg: cfg.clone(),
+    };
+    if let Some(cmd) = parse_builtin_command(&msg.text()) {
+        match orch.handle_command(cmd, msg).await {
+            Some(custom) => custom,
+            None => cmd.default_reply(partner_id, &msg.session_key(), &msg.channel_id),
+        }
+    } else {
+        run_partner_reply(paths, partner_id, cfg, &msg.text()).await
+    }
 }
 
 fn err_resp(status: StatusCode, detail: impl Into<String>) -> Response {
@@ -444,18 +365,76 @@ async fn run_partner_reply(
 pub async fn partner_soul_sources_handler(paths: RuntimePaths) -> Response {
     let store = PartnerStore::new(&paths);
     let souls = store.list_souls().unwrap_or_default();
-    let sources: Vec<Value> = souls
+    let library: Vec<Value> = souls
         .into_iter()
         .map(|s| {
+            let desc = s
+                .content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_string();
             json!({
                 "id": s.id,
                 "name": s.name,
-                "description": s.content.lines().next().unwrap_or(""),
+                "content": s.content,
+                "description": desc,
                 "source": "library",
             })
         })
         .collect();
-    Json(json!({ "sources": sources })).into_response()
+
+    let mut personas: Vec<Value> = Vec::new();
+    let personas_dir = paths.personas_dir_for_user("local_admin", true);
+    if let Ok(entries) = fs::read_dir(&personas_dir) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let md_path = dir.join("PERSONA.md");
+            let Ok(raw) = fs::read_to_string(&md_path) else {
+                continue;
+            };
+            let Some(folder_name) = dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let mut name = folder_name.to_string();
+            let mut description = String::new();
+            let body = if let Some(rest) = raw.strip_prefix("---\n")
+                && let Some((fm, after)) = rest.split_once("\n---")
+            {
+                for line in fm.lines() {
+                    if let Some(v) = line.strip_prefix("name:") {
+                        let t = v.trim().trim_matches('"').trim_matches('\'');
+                        if !t.is_empty() {
+                            name = t.to_string();
+                        }
+                    } else if let Some(v) = line.strip_prefix("description:") {
+                        description = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    }
+                }
+                after.trim().to_string()
+            } else {
+                raw.trim().to_string()
+            };
+            personas.push(json!({
+                "name": name,
+                "description": description,
+                "content": body,
+            }));
+        }
+    }
+
+    Json(json!({
+        "library": library,
+        "personas": personas,
+        "sources": library,
+    }))
+    .into_response()
 }
 
 pub async fn partner_navigation_handler(paths: RuntimePaths, user: CurrentUser) -> Response {
@@ -743,6 +722,26 @@ pub async fn partner_inbound_webhook_handler(
     headers: HeaderMap,
     raw_body: Vec<u8>,
 ) -> Response {
+    partner_inbound_webhook_handler_with_query(
+        paths,
+        partner_id,
+        channel,
+        headers,
+        HashMap::new(),
+        raw_body,
+    )
+    .await
+}
+
+/// Phase 1 + Phase 2 unified inbound IM webhook intake (`GET/POST /api/partners/{partner_id}/webhook/{channel}`).
+pub async fn partner_inbound_webhook_handler_with_query(
+    paths: RuntimePaths,
+    partner_id: String,
+    channel: String,
+    headers: HeaderMap,
+    query: HashMap<String, String>,
+    raw_body: Vec<u8>,
+) -> Response {
     if !safe_id(&partner_id) {
         return err_resp(StatusCode::BAD_REQUEST, "Invalid partner_id");
     }
@@ -755,151 +754,159 @@ pub async fn partner_inbound_webhook_handler(
     };
     let ch_key = channel.trim().to_ascii_lowercase();
     let ch_cfg = cfg.channels.get(&ch_key).cloned().unwrap_or(json!({}));
-    let payload: Value = serde_json::from_slice(&raw_body).unwrap_or(json!({}));
+    let account_cfg =
+        ChannelAccountConfig::from_partner_channel(&partner_id, &ch_key, ch_cfg.clone());
+    let header_map = header_map_to_string_map(&headers);
 
     match ch_key.as_str() {
-        "slack" => {
-            let secret = ch_cfg
-                .get("signing_secret")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !secret.is_empty() {
-                let ts = headers
-                    .get("x-slack-request-timestamp")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let sig = headers
-                    .get("x-slack-signature")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                if !ChannelClient::slack_verify_signature(secret, ts, &raw_body, sig) {
-                    return err_resp(StatusCode::UNAUTHORIZED, "Invalid Slack HMAC signature");
+        "slack" | "feishu" | "dingtalk" | "wecom" | "msteams" => {
+            let adapter: Arc<dyn ChannelAdapter> = match ch_key.as_str() {
+                "slack" => match SlackAdapter::from_config(&account_cfg) {
+                    Ok(a) => Arc::new(a),
+                    Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                },
+                "feishu" => match FeishuAdapter::from_config(&account_cfg) {
+                    Ok(a) => Arc::new(a),
+                    Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                },
+                "dingtalk" => match DingTalkAdapter::from_config(&account_cfg) {
+                    Ok(a) => Arc::new(a),
+                    Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                },
+                "msteams" => match MsTeamsAdapter::from_config(&account_cfg) {
+                    Ok(a) => Arc::new(a),
+                    Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                },
+                _ => match WeComAdapter::from_config(&account_cfg) {
+                    Ok(a) => Arc::new(a),
+                    Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                },
+            };
+            let outcome = match adapter.handle_webhook(&header_map, &query, &raw_body).await {
+                Ok(o) => o,
+                Err(err) => return err_resp(StatusCode::UNAUTHORIZED, err.to_string()),
+            };
+            match outcome {
+                WebhookOutcome::Challenge(val) => {
+                    // Official WeCom GET verification requires plain-text echostr body.
+                    if ch_key == "wecom"
+                        && let Some(echo) = val.get("echostr").and_then(Value::as_str)
+                    {
+                        return (StatusCode::OK, echo.to_string()).into_response();
+                    }
+                    Json(val).into_response()
                 }
-            }
-            match ChannelClient::slack_parse_event(&payload) {
-                SlackEventOutcome::UrlVerification { challenge } => {
-                    Json(json!({ "challenge": challenge })).into_response()
+                WebhookOutcome::Ignored => {
+                    Json(json!({ "ok": true, "ignored": true })).into_response()
                 }
-                SlackEventOutcome::Message(msg) => {
-                    let reply = run_partner_reply(&paths, &partner_id, &cfg, &msg.text).await;
+                WebhookOutcome::Message(unified) => {
+                    let unified = *unified;
+                    if !is_sender_allowed(&account_cfg.allow_from, &unified.sender_id) {
+                        return Json(
+                            json!({ "ok": true, "ignored": true, "reason": "sender_not_allowed" }),
+                        )
+                        .into_response();
+                    }
+                    match partner_supervisor().admit_webhook(&partner_id, &unified) {
+                        PublishOutcome::Duplicate => {
+                            return Json(json!({ "ok": true, "duplicate": true })).into_response();
+                        }
+                        PublishOutcome::RateLimited => {
+                            return err_resp(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "Sender rate limit exceeded",
+                            );
+                        }
+                        _ => {}
+                    }
+                    let reply = resolve_webhook_reply(&paths, &partner_id, &cfg, &unified).await;
                     let (turn_id, _) = record_partner_turn(
                         &paths,
                         &partner_id,
-                        &format!("slack:{}", msg.chat_id),
-                        &msg.text,
+                        &unified.session_key(),
+                        &unified.text(),
                         &reply,
                     );
+                    if ch_key == "msteams" {
+                        let outbound = OutboundMessage::text(
+                            "msteams",
+                            account_cfg.account_id.clone(),
+                            unified.conversation_id.clone(),
+                            reply.clone(),
+                        );
+                        let _ = adapter.send(outbound).await;
+                    }
+                    partner_supervisor().record_webhook_metrics(&partner_id, &ch_key, true);
                     Json(json!({
                         "ok": true,
-                        "channel": "slack",
+                        "channel": ch_key,
                         "turn_id": turn_id,
                         "reply": reply,
                     }))
                     .into_response()
                 }
-                SlackEventOutcome::Ignored => {
-                    Json(json!({ "ok": true, "ignored": true })).into_response()
-                }
-            }
-        }
-        "feishu" => {
-            let vtoken = ch_cfg.get("verification_token").and_then(Value::as_str);
-            match DomesticImClient::feishu_parse_callback(&payload, vtoken) {
-                Ok(FeishuEventOutcome::UrlVerification { challenge }) => {
-                    Json(json!({ "challenge": challenge })).into_response()
-                }
-                Ok(FeishuEventOutcome::Message(msg)) => {
-                    let reply = run_partner_reply(&paths, &partner_id, &cfg, &msg.text).await;
-                    let (turn_id, _) = record_partner_turn(
-                        &paths,
-                        &partner_id,
-                        &format!("feishu:{}", msg.chat_id),
-                        &msg.text,
-                        &reply,
-                    );
-                    Json(json!({
-                        "ok": true,
-                        "channel": "feishu",
-                        "turn_id": turn_id,
-                        "reply": reply,
-                    }))
-                    .into_response()
-                }
-                Ok(FeishuEventOutcome::Ignored) => {
-                    Json(json!({ "ok": true, "ignored": true })).into_response()
-                }
-                Err(err) => err_resp(StatusCode::UNAUTHORIZED, err.to_string()),
             }
         }
         _ => {
-            let secret = ch_cfg
-                .get("secret")
-                .or_else(|| ch_cfg.get("webhook_secret"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !secret.is_empty() {
-                let sig = headers
-                    .get("x-webhook-signature")
-                    .or_else(|| headers.get("x-signature"))
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                if !verify_simple_hmac_hex(secret, &raw_body, sig) {
-                    return err_resp(StatusCode::UNAUTHORIZED, "Invalid webhook HMAC signature");
+            let adapter = match WebhookAdapter::from_config(&account_cfg) {
+                Ok(a) => a,
+                Err(err) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            };
+            let outcome = match adapter.handle_webhook(&header_map, &query, &raw_body).await {
+                Ok(o) => o,
+                Err(err) => return err_resp(StatusCode::UNAUTHORIZED, err.to_string()),
+            };
+            match outcome {
+                WebhookOutcome::Challenge(val) => Json(val).into_response(),
+                WebhookOutcome::Ignored => {
+                    Json(json!({ "ok": true, "ignored": true })).into_response()
+                }
+                WebhookOutcome::Message(unified) => {
+                    let unified = *unified;
+                    if !is_sender_allowed(&account_cfg.allow_from, &unified.sender_id) {
+                        return Json(
+                            json!({ "ok": true, "ignored": true, "reason": "sender_not_allowed" }),
+                        )
+                        .into_response();
+                    }
+                    match partner_supervisor().admit_webhook(&partner_id, &unified) {
+                        PublishOutcome::Duplicate => {
+                            return Json(json!({ "ok": true, "duplicate": true })).into_response();
+                        }
+                        PublishOutcome::RateLimited => {
+                            return err_resp(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "Sender rate limit exceeded",
+                            );
+                        }
+                        _ => {}
+                    }
+                    let reply = resolve_webhook_reply(&paths, &partner_id, &cfg, &unified).await;
+                    let (turn_id, _) = record_partner_turn(
+                        &paths,
+                        &partner_id,
+                        &unified.session_key(),
+                        &unified.text(),
+                        &reply,
+                    );
+                    let mut outbound = OutboundMessage::text(
+                        ch_key.clone(),
+                        account_cfg.account_id.clone(),
+                        unified.conversation_id.clone(),
+                        reply.clone(),
+                    );
+                    outbound.metadata = json!({ "turn_id": turn_id });
+                    let outbound_ok = adapter.send(outbound).await.is_ok();
+                    partner_supervisor().record_webhook_metrics(&partner_id, &ch_key, outbound_ok);
+                    Json(json!({
+                        "ok": true,
+                        "channel": ch_key,
+                        "turn_id": turn_id,
+                        "reply": reply,
+                    }))
+                    .into_response()
                 }
             }
-            let text = payload
-                .get("text")
-                .or_else(|| payload.pointer("/text/content"))
-                .or_else(|| payload.get("content"))
-                .or_else(|| payload.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if text.is_empty() {
-                return Json(json!({ "ok": true, "ignored": true })).into_response();
-            }
-            let chat_id = payload
-                .get("chat_id")
-                .or_else(|| payload.get("conversationId"))
-                .or_else(|| payload.get("sender_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let reply = run_partner_reply(&paths, &partner_id, &cfg, &text).await;
-            let (turn_id, _) = record_partner_turn(
-                &paths,
-                &partner_id,
-                &format!("{ch_key}:{chat_id}"),
-                &text,
-                &reply,
-            );
-            if let Some(outbound) = ch_cfg
-                .get("outbound_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Ok(client) = ChannelClient::new()
-            {
-                let _ = client
-                    .webhook_send_message(
-                        outbound,
-                        &json!({
-                            "partner_id": partner_id,
-                            "channel": ch_key,
-                            "chat_id": chat_id,
-                            "text": reply,
-                            "turn_id": turn_id,
-                        }),
-                    )
-                    .await;
-            }
-            Json(json!({
-                "ok": true,
-                "channel": ch_key,
-                "turn_id": turn_id,
-                "reply": reply,
-            }))
-            .into_response()
         }
     }
 }
@@ -921,6 +928,14 @@ pub async fn partner_channels_reload_handler(
         &partner_dir(&paths, &partner_id).join("runtime_state.json"),
         &st,
     );
+    if partner_supervisor().is_running(&partner_id) {
+        let active = spawn_partner_supervisor(paths.clone(), partner_id.clone(), cfg.clone());
+        st["active_channels"] = json!(active);
+        let _ = write_json(
+            &partner_dir(&paths, &partner_id).join("runtime_state.json"),
+            &st,
+        );
+    }
     let enabled_channels: Vec<String> = cfg
         .channels
         .iter()
@@ -946,20 +961,10 @@ pub async fn partner_channels_status_handler(
         Err(r) => return r,
     };
     let st = load_partner_runtime_state(&paths, &partner_id);
-    let (live_running, messages_processed) = {
-        let map = partner_supervisor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match map.get(&partner_id) {
-            Some(h) => (
-                !h.cancel.is_cancelled(),
-                *h.messages_processed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            ),
-            None => (false, 0),
-        }
-    };
+    let snap = partner_supervisor().status_snapshot(&partner_id);
+    let live_running = snap.as_ref().is_some_and(|s| s.running);
+    let messages_processed = snap.as_ref().map_or(0, |s| s.messages_processed);
+    let dead_letter_count = snap.as_ref().map_or(0, |s| s.dead_letter_count);
     let running = live_running || st["running"].as_bool().unwrap_or(false);
     let mut channels = Map::new();
     for (ch_name, ch_cfg) in &cfg.channels {
@@ -967,21 +972,48 @@ pub async fn partner_channels_status_handler(
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        channels.insert(
-            ch_name.clone(),
-            json!({
-                "enabled": enabled,
-                "connected": running && enabled,
-                "live_supervisor": live_running && enabled,
-                "state": if running && enabled { "connected" } else if enabled { "stopped" } else { "disabled" },
-            }),
-        );
+        let ch_key = ch_name.trim().to_ascii_lowercase();
+        if let Some(health) = snap.as_ref().and_then(|s| s.channels.get(&ch_key)) {
+            let state_str = serde_json::to_value(health.state)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "stopped".to_string());
+            channels.insert(
+                ch_name.clone(),
+                json!({
+                    "enabled": enabled,
+                    "connected": health.connected,
+                    "live_supervisor": live_running && enabled,
+                    "state": state_str,
+                    "account_id": health.account_id,
+                    "inbound_count": health.inbound_count,
+                    "outbound_ok": health.outbound_ok,
+                    "outbound_err": health.outbound_err,
+                    "reconnect_count": health.reconnect_count,
+                    "last_event_at": health.last_event_at,
+                    "last_error": health.last_error,
+                    "setup_state": health.setup_state,
+                }),
+            );
+        } else {
+            channels.insert(
+                ch_name.clone(),
+                json!({
+                    "enabled": enabled,
+                    "connected": running && enabled,
+                    "live_supervisor": live_running && enabled,
+                    "state": if running && enabled { "connected" } else if enabled { "stopped" } else { "disabled" },
+                }),
+            );
+        }
     }
     Json(json!({
         "partner_id": partner_id,
         "running": running,
         "live_supervisor": live_running,
         "messages_processed": messages_processed,
+        "dead_letter_count": dead_letter_count,
+        "supported_adapters": partner_supervisor().registry().supported_types(),
         "channels": channels,
     }))
     .into_response()
@@ -992,18 +1024,54 @@ pub async fn partner_weixin_qr_start_handler(
     user: CurrentUser,
     partner_id: String,
 ) -> Response {
-    if let Err(r) = load_partner_checked(&paths, &user, &partner_id) {
-        return r;
-    }
+    let cfg = match load_partner_checked(&paths, &user, &partner_id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let session_id = format!("wxqr_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let rec = json!({
-        "session_id": session_id,
-        "partner_id": partner_id,
-        "status": "pending_scan",
-        "qr_url": format!("weixin://login/deeptutor/{session_id}"),
-        "created_at": now_ts(),
-        "expires_in": 300,
-    });
+    let wx_cfg = cfg.channels.get("weixin").cloned().unwrap_or(json!({}));
+    let base_url = wx_cfg
+        .get("base_url")
+        .or_else(|| wx_cfg.get("api_base"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let route_tag = wx_cfg
+        .get("route_tag")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    // When `weixin.base_url` is configured, execute the live iLink QR handshake.
+    let rec = if !base_url.is_empty()
+        && let Ok(qr_client) = WeixinQrClient::new()
+        && let Ok(code) = qr_client.fetch_qr_code(&base_url, &route_tag).await
+    {
+        json!({
+            "session_id": session_id,
+            "partner_id": partner_id,
+            "status": "pending_scan",
+            "mode": "ilink",
+            "qrcode_id": code.qrcode_id,
+            "qr_url": code.scan_payload,
+            "poll_base_url": base_url,
+            "route_tag": route_tag,
+            "created_at": now_ts(),
+            "expires_in": 300,
+        })
+    } else {
+        json!({
+            "session_id": session_id,
+            "partner_id": partner_id,
+            "status": "pending_scan",
+            "mode": "local_stub",
+            "qr_url": format!("weixin://login/deeptutor/{session_id}"),
+            "created_at": now_ts(),
+            "expires_in": 300,
+        })
+    };
     let _ = write_json(
         &partner_dir(&paths, &partner_id)
             .join("weixin_qr")
@@ -1019,18 +1087,89 @@ pub async fn partner_weixin_qr_poll_handler(
     partner_id: String,
     session_id: String,
 ) -> Response {
-    if let Err(r) = load_partner_checked(&paths, &user, &partner_id) {
-        return r;
-    }
+    let mut cfg = match load_partner_checked(&paths, &user, &partner_id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     if !safe_id(&session_id) {
         return err_resp(StatusCode::BAD_REQUEST, "Invalid session_id");
     }
     let path = partner_dir(&paths, &partner_id)
         .join("weixin_qr")
         .join(format!("{session_id}.json"));
-    let Some(val) = read_json(&path) else {
+    let Some(mut val) = read_json(&path) else {
         return err_resp(StatusCode::NOT_FOUND, "Weixin QR session not found");
     };
+
+    if val.get("mode").and_then(Value::as_str) == Some("ilink")
+        && val.get("status").and_then(Value::as_str) != Some("confirmed")
+        && let Some(qrcode_id) = val
+            .get("qrcode_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        && let Some(poll_base) = val
+            .get("poll_base_url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        && let Ok(qr_client) = WeixinQrClient::new()
+    {
+        let route_tag = val
+            .get("route_tag")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Ok(outcome) = qr_client
+            .poll_qr_code(&poll_base, &qrcode_id, &route_tag)
+            .await
+        {
+            match outcome {
+                WeixinQrOutcome::Waiting | WeixinQrOutcome::Unknown => {
+                    val["status"] = json!("pending_scan");
+                }
+                WeixinQrOutcome::Scanned { poll_base_url } => {
+                    val["status"] = json!("scanned");
+                    if !poll_base_url.is_empty() {
+                        val["poll_base_url"] = json!(poll_base_url);
+                    }
+                }
+                WeixinQrOutcome::Expired => {
+                    val["status"] = json!("expired");
+                }
+                WeixinQrOutcome::Error => {
+                    val["status"] = json!("error");
+                }
+                WeixinQrOutcome::Confirmed {
+                    token,
+                    base_url,
+                    bot_id,
+                    user_id,
+                } => {
+                    val["status"] = json!("confirmed");
+                    val["bot_id"] = json!(bot_id);
+                    val["user_id"] = json!(user_id);
+                    // Persist confirmed iLink credentials directly into PartnerStore config.
+                    let entry = cfg
+                        .channels
+                        .entry("weixin".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("enabled".to_string(), json!(true));
+                        obj.insert("bot_token".to_string(), json!(token));
+                        if !base_url.is_empty() {
+                            obj.insert("base_url".to_string(), json!(base_url));
+                        }
+                    }
+                    let store = PartnerStore::new(&paths);
+                    let _ = store.save_config(&partner_id, &cfg);
+                    if partner_supervisor().is_running(&partner_id) {
+                        let _ = spawn_partner_supervisor(paths.clone(), partner_id.clone(), cfg);
+                    }
+                }
+            }
+            let _ = write_json(&path, &val);
+        }
+    }
+
     Json(val).into_response()
 }
 

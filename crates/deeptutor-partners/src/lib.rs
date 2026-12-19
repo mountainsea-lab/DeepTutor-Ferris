@@ -1,10 +1,18 @@
-//! Native Rust `M-09` (Domestic IM), `M-10` (Matrix), and `M-11` (International & Community IM)
+//! Native Rust multi-channel IM runtime (`Phase 1` unified messaging base),
+//! `M-09` (Domestic IM), `M-10` (Matrix), and `M-11` (International & Community IM)
 //! channels and Partner persistence store matching `deeptutor/services/partners/manager.py`.
 
+pub mod adapter;
+pub mod adapters;
+pub mod bus;
 pub mod channels;
 pub mod config;
 pub mod domestic;
 pub mod matrix;
+pub mod protocol;
+pub mod registry;
+pub mod router;
+pub mod runtime;
 
 use thiserror::Error;
 
