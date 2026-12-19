@@ -11,8 +11,11 @@
 /web/node_modules/
 /web/.next/
 /web/out/
+/web/tsconfig.deeptutor-build-*.json
 
 # OS & editor junk
 .DS_Store
 Thumbs.db
 *.swp
+.idea/
+.vscode/
