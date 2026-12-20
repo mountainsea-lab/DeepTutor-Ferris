@@ -1583,6 +1583,13 @@ export interface GitHubSource {
   last_sync_error: string | null;
   files_synced: number;
   added_at: string;
+  total_matched_files?: number;
+  pending_files?: number;
+  total_bytes?: number;
+  max_single_file_bytes?: number;
+  max_batch_bytes?: number;
+  max_batch_files?: number;
+  last_warnings?: string[];
 }
 
 export interface AddGitHubSourcePayload {
@@ -1590,6 +1597,146 @@ export interface AddGitHubSourcePayload {
   branch?: string;
   path?: string;
   glob?: string;
+  max_single_file_bytes?: number;
+  max_batch_bytes?: number;
+  max_batch_files?: number;
+}
+
+export interface GitHubDirSummary {
+  path: string;
+  file_count: number;
+  pending_count: number;
+  total_bytes: number;
+  total_size_human: string;
+  pending_bytes: number;
+  pending_size_human: string;
+}
+
+export interface GitHubPreviewFile {
+  path: string;
+  name: string;
+  directory: string;
+  size: number;
+  size_human: string;
+  sha: string;
+  already_synced: boolean;
+  oversized: boolean;
+  selectable: boolean;
+  batch_index: number | null;
+}
+
+export interface GitHubBatchPlanItem {
+  batch_index: number;
+  file_count: number;
+  total_bytes: number;
+  total_size_human: string;
+  paths_preview: string[];
+}
+
+export interface GitHubPreviewLimits {
+  max_single_file_bytes: number;
+  max_batch_bytes: number;
+  max_batch_files: number;
+  hard_max_single_file_bytes: number;
+}
+
+export interface PreviewGitHubSourcePayload {
+  source_id?: string;
+  repo?: string;
+  branch?: string;
+  path?: string;
+  glob?: string;
+  max_single_file_bytes?: number;
+  max_batch_bytes?: number;
+  max_batch_files?: number;
+  file_limit?: number;
+  dir_depth?: number;
+}
+
+export interface GitHubPreviewResult {
+  repo: string;
+  branch: string;
+  path: string;
+  glob: string;
+  tree_sha: string;
+  truncated: boolean;
+  total_files: number;
+  total_bytes: number;
+  total_size_human: string;
+  pending_files: number;
+  pending_bytes: number;
+  pending_size_human: string;
+  already_synced_files: number;
+  oversized_files_count: number;
+  exceeds_batch_limits: boolean;
+  requires_selection: boolean;
+  total_batches: number;
+  limits: GitHubPreviewLimits;
+  warnings: string[];
+  directories: GitHubDirSummary[];
+  suggested_batches: GitHubBatchPlanItem[];
+  files: GitHubPreviewFile[];
+  files_omitted: number;
+}
+
+export interface ImportGitHubBatchPayload {
+  selected_paths?: string[];
+  path_prefix?: string;
+  batch_offset?: number;
+  batch_limit?: number;
+  max_batch_bytes?: number;
+  max_single_file_bytes?: number;
+  allow_oversized?: boolean;
+  force?: boolean;
+  reindex?: boolean;
+}
+
+export interface GitHubBatchImportResult {
+  ok: boolean;
+  source_id: string;
+  repo: string;
+  branch: string;
+  tree_sha: string;
+  skipped: boolean;
+  files_added: number;
+  files_updated: number;
+  files_skipped: number;
+  files_removed: number;
+  skipped_oversized: Array<{
+    path: string;
+    size: number;
+    size_human: string;
+    limit_bytes: number;
+  }>;
+  failed_files: Array<{ path: string; error: string }>;
+  downloaded_bytes: number;
+  downloaded_size_human: string;
+  total_matched_files: number;
+  total_matched_bytes: number;
+  remaining_files: number;
+  remaining_bytes: number;
+  remaining_size_human: string;
+  has_more: boolean;
+  task_id: string | null;
+  indexing_mode: "sync" | "background" | "none" | string;
+  files: string[];
+  imported_repo_paths: string[];
+  warnings: string[];
+  error: string | null;
+}
+
+export interface SyncGitHubSourcesPayload {
+  source_id?: string;
+  selected_paths?: string[];
+  path_prefix?: string;
+  batch_offset?: number;
+  batch_limit?: number;
+  max_batch_bytes?: number;
+  max_single_file_bytes?: number;
+  allow_oversized?: boolean;
+  auto_batch?: boolean;
+  force?: boolean;
+  reindex?: boolean;
 }
 
 export interface GitHubSyncResult {
@@ -1600,6 +1747,20 @@ export interface GitHubSyncResult {
   files_added: number;
   files_updated: number;
   files_removed: number;
+  files_skipped?: number;
+  requires_selection?: boolean;
+  pending_files?: number;
+  pending_bytes?: number;
+  pending_size_human?: string;
+  remaining_files?: number;
+  remaining_bytes?: number;
+  has_more?: boolean;
+  downloaded_bytes?: number;
+  downloaded_size_human?: string;
+  task_id?: string | null;
+  indexing_mode?: string;
+  directories?: GitHubDirSummary[];
+  warnings?: string[];
   error: string | null;
 }
 
@@ -1634,6 +1795,15 @@ export async function addGitHubSource(
         branch: payload.branch ?? "main",
         path: payload.path ?? "",
         glob: payload.glob ?? "*.md",
+        ...(payload.max_single_file_bytes !== undefined
+          ? { max_single_file_bytes: payload.max_single_file_bytes }
+          : {}),
+        ...(payload.max_batch_bytes !== undefined
+          ? { max_batch_bytes: payload.max_batch_bytes }
+          : {}),
+        ...(payload.max_batch_files !== undefined
+          ? { max_batch_files: payload.max_batch_files }
+          : {}),
       }),
     },
   );
@@ -1644,6 +1814,58 @@ export async function addGitHubSource(
   }
   invalidateKnowledgeCaches();
   return (await res.json()) as GitHubSource;
+}
+
+export async function previewGitHubSource(
+  kbName: string,
+  payload: PreviewGitHubSourcePayload,
+): Promise<GitHubPreviewResult> {
+  const res = await apiFetch(
+    apiUrl(
+      `/api/knowledge-bases/${encodeURIComponent(kbName)}/github-source/preview`,
+    ),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(
+      await readErrorDetail(
+        res,
+        `Failed to preview GitHub source (${res.status})`,
+      ),
+    );
+  }
+  return (await res.json()) as GitHubPreviewResult;
+}
+
+export async function importGitHubBatch(
+  kbName: string,
+  sourceId: string,
+  payload: ImportGitHubBatchPayload = {},
+): Promise<GitHubBatchImportResult> {
+  const res = await apiFetch(
+    apiUrl(
+      `/api/knowledge-bases/${encodeURIComponent(kbName)}/github-source/${encodeURIComponent(sourceId)}/import-batch`,
+    ),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(
+      await readErrorDetail(
+        res,
+        `GitHub batch import failed (${res.status})`,
+      ),
+    );
+  }
+  invalidateKnowledgeCaches();
+  return (await res.json()) as GitHubBatchImportResult;
 }
 
 export async function removeGitHubSource(
@@ -1669,16 +1891,25 @@ export async function removeGitHubSource(
 
 export async function syncGitHubSources(
   kbName: string,
+  payload?: SyncGitHubSourcesPayload,
 ): Promise<GitHubSyncResult[]> {
+  const init: RequestInit = payload
+    ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    : { method: "POST" };
   const res = await apiFetch(
     apiUrl(`/api/knowledge-bases/${encodeURIComponent(kbName)}/sync-github`),
-    { method: "POST" },
+    init,
   );
   if (!res.ok) {
     throw new Error(
       await readErrorDetail(res, `GitHub sync failed (${res.status})`),
     );
   }
+  invalidateKnowledgeCaches();
   const body = await res.json();
   return (body.results ?? []) as GitHubSyncResult[];
 }
