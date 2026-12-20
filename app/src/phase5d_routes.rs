@@ -44,8 +44,9 @@ use deeptutor_core_routes::cowriter_memory_adv_routes::{
     memory_undo_run_handler,
 };
 use deeptutor_core_routes::kb_advanced_routes::{
-    AddGithubSourcePayload, AddWebSourcePayload, GraphPathQuery, GraphSearchQuery, KbChunksQuery,
-    LinkFolderPayload, MoveKbFilePayload, ProviderModePayload, SourcePageQuery,
+    AddGithubSourcePayload, AddWebSourcePayload, GraphPathQuery, GraphSearchQuery,
+    ImportGithubBatchPayload, KbChunksQuery, LinkFolderPayload, MoveKbFilePayload,
+    PreviewGithubSourcePayload, ProviderModePayload, SourcePageQuery, SyncGithubSourcesPayload,
     ThreeWayHybridSearchPayload, VisualCoverageQuery, WebSourceSchedulePayload,
     kb_add_github_source_handler, kb_add_web_source_handler, kb_cancel_indexing_run_handler,
     kb_chunks_handler, kb_clear_progress_handler, kb_configs_sync_handler,
@@ -53,18 +54,18 @@ use deeptutor_core_routes::kb_advanced_routes::{
     kb_download_file_handler, kb_embedding_usage_handler, kb_file_preview_text_handler,
     kb_get_pipeline_config_handler, kb_graph_get_handler, kb_graph_neighbors_handler,
     kb_graph_path_handler, kb_graph_search_handler, kb_graphrag_model_compat_handler,
-    kb_indexing_readiness_handler, kb_indexing_run_handler, kb_kiwix_articles_handler,
-    kb_kiwix_catalog_handler, kb_link_folder_handler, kb_list_github_sources_handler,
-    kb_list_ima_handler, kb_list_linked_folders_handler, kb_list_web_sources_handler,
-    kb_move_file_handler, kb_pipeline_model_options_handler, kb_pipeline_preflight_handler,
-    kb_probe_folder_handler, kb_probe_http_connector_handler, kb_put_active_model_handler,
-    kb_put_indexing_policy_handler, kb_put_pipeline_config_handler,
-    kb_put_rag_provider_mode_handler, kb_rag_providers_handler, kb_reindex_config_handler,
-    kb_reindex_handler, kb_source_page_handler, kb_supported_file_types_handler,
-    kb_sync_folder_handler, kb_sync_github_sources_handler, kb_sync_web_sources_handler,
-    kb_task_stream_sse_handler, kb_three_way_hybrid_search_handler, kb_unlink_folder_handler,
-    kb_visual_asset_handler, kb_visual_coverage_handler, kb_web_source_action_handler,
-    kb_web_source_pairings_handler, kb_web_source_schedule_handler,
+    kb_import_github_batch_handler, kb_indexing_readiness_handler, kb_indexing_run_handler,
+    kb_kiwix_articles_handler, kb_kiwix_catalog_handler, kb_link_folder_handler,
+    kb_list_github_sources_handler, kb_list_ima_handler, kb_list_linked_folders_handler,
+    kb_list_web_sources_handler, kb_move_file_handler, kb_pipeline_model_options_handler,
+    kb_pipeline_preflight_handler, kb_preview_github_source_handler, kb_probe_folder_handler,
+    kb_probe_http_connector_handler, kb_put_active_model_handler, kb_put_indexing_policy_handler,
+    kb_put_pipeline_config_handler, kb_put_rag_provider_mode_handler, kb_rag_providers_handler,
+    kb_reindex_config_handler, kb_reindex_handler, kb_source_page_handler,
+    kb_supported_file_types_handler, kb_sync_folder_handler, kb_sync_github_sources_handler,
+    kb_sync_web_sources_handler, kb_task_stream_sse_handler, kb_three_way_hybrid_search_handler,
+    kb_unlink_folder_handler, kb_visual_asset_handler, kb_visual_coverage_handler,
+    kb_web_source_action_handler, kb_web_source_pairings_handler, kb_web_source_schedule_handler,
     kb_web_source_sync_jobs_handler,
 };
 use deeptutor_core_routes::kb_routes::list_kbs_handler;
@@ -86,7 +87,8 @@ use deeptutor_core_routes::workspace_system_routes::settings_llm_options_handler
 use serde_json::{Map, Value, json};
 
 use crate::native_routes::{
-    AppState, parse_json_body, proxy_unported_method, unit_killed_to_original,
+    AppState, parse_json_body, parse_optional_json_body, proxy_unported_method,
+    unit_killed_to_original,
 };
 use crate::original;
 
@@ -146,8 +148,10 @@ pub fn active_routes() -> Vec<&'static str> {
             "DELETE /api/knowledge-bases/{kb_name}/linked-folders/{folder_id}",
             "POST /api/knowledge-bases/{kb_name}/sync-folder/{folder_id}",
             "POST /api/knowledge-bases/{kb_name}/github-source",
+            "POST /api/knowledge-bases/{kb_name}/github-source/preview",
             "GET /api/knowledge-bases/{kb_name}/github-sources",
             "DELETE /api/knowledge-bases/{kb_name}/github-source/{source_id}",
+            "POST /api/knowledge-bases/{kb_name}/github-source/{source_id}/import-batch",
             "POST /api/knowledge-bases/{kb_name}/sync-github",
             "POST /api/knowledge-bases/{kb_name}/web-source",
             "GET /api/knowledge-bases/{kb_name}/web-sources",
@@ -461,12 +465,20 @@ pub fn router() -> Router<AppState> {
             post(route_kb_add_github_source).fallback(proxy_unported_method),
         )
         .route(
+            "/api/knowledge-bases/{kb_name}/github-source/preview",
+            post(route_kb_preview_github_source).fallback(proxy_unported_method),
+        )
+        .route(
             "/api/knowledge-bases/{kb_name}/github-sources",
             get(route_kb_list_github_sources).fallback(proxy_unported_method),
         )
         .route(
             "/api/knowledge-bases/{kb_name}/github-source/{source_id}",
             delete(route_kb_delete_github_source).fallback(proxy_unported_method),
+        )
+        .route(
+            "/api/knowledge-bases/{kb_name}/github-source/{source_id}/import-batch",
+            post(route_kb_import_github_batch).fallback(proxy_unported_method),
         )
         .route(
             "/api/knowledge-bases/{kb_name}/sync-github",
@@ -1447,6 +1459,45 @@ async fn route_kb_delete_github_source(
     kb_delete_github_source_handler(state.core.paths.clone(), user, kb_name, source_id).await
 }
 
+async fn route_kb_preview_github_source(
+    State(state): State<AppState>,
+    Path(kb_name): Path<String>,
+    req: Request,
+) -> Response {
+    if unit_killed_to_original("KB") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let user = match require_user(&state, req.headers()) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let payload: PreviewGithubSourcePayload = match parse_optional_json_body(req).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    kb_preview_github_source_handler(state.core.paths.clone(), user, kb_name, payload).await
+}
+
+async fn route_kb_import_github_batch(
+    State(state): State<AppState>,
+    Path((kb_name, source_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    if unit_killed_to_original("KB") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let user = match require_user(&state, req.headers()) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let payload: ImportGithubBatchPayload = match parse_optional_json_body(req).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    kb_import_github_batch_handler(state.core.paths.clone(), user, kb_name, source_id, payload)
+        .await
+}
+
 async fn route_kb_sync_github_sources(
     State(state): State<AppState>,
     Path(kb_name): Path<String>,
@@ -1459,7 +1510,11 @@ async fn route_kb_sync_github_sources(
         Ok(u) => u,
         Err(r) => return r,
     };
-    kb_sync_github_sources_handler(state.core.paths.clone(), user, kb_name).await
+    let payload: SyncGithubSourcesPayload = match parse_optional_json_body(req).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    kb_sync_github_sources_handler(state.core.paths.clone(), user, kb_name, payload).await
 }
 
 async fn route_kb_add_web_source(

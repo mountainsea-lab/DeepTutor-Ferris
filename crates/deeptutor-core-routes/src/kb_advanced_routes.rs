@@ -2301,115 +2301,12 @@ pub async fn kb_sync_folder_handler(
     .into_response()
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AddGithubSourcePayload {
-    #[serde(alias = "repo_url")]
-    pub repo: String,
-    #[serde(default = "default_main")]
-    pub branch: String,
-    #[serde(default)]
-    pub path: String,
-    #[serde(default = "default_md_glob")]
-    pub glob: String,
-}
-
-fn default_main() -> String {
-    "main".to_string()
-}
-fn default_md_glob() -> String {
-    "*.md".to_string()
-}
-
-pub async fn kb_add_github_source_handler(
-    paths: RuntimePaths,
-    user: CurrentUser,
-    kb_name: String,
-    payload: AddGithubSourcePayload,
-) -> Response {
-    let kb_name = match safe_kb_name(&kb_name) {
-        Ok(n) => n,
-        Err((st, m)) => return err_resp(st, m),
-    };
-    let kb_dir = paths
-        .knowledge_bases_dir_for_user(&user.id, user.is_admin())
-        .join(&kb_name);
-    if !kb_dir.is_dir() {
-        return err_resp(StatusCode::NOT_FOUND, format!("KB '{kb_name}' not found"));
-    }
-    let mut sources = load_kb_list(&kb_dir, "github_sources.json");
-    let info = json!({
-        "id": format!("gh_{}", &Uuid::new_v4().simple().to_string()[..10]),
-        "repo": payload.repo.trim(),
-        "branch": payload.branch.trim(),
-        "path": payload.path.trim(),
-        "glob": payload.glob.trim(),
-        "enabled": true,
-        "last_synced_sha": "",
-        "last_synced_at": "",
-        "last_sync_status": "pending",
-        "last_sync_error": Value::Null,
-        "files_synced": 0,
-        "added_at": now_iso(),
-    });
-    sources.push(info.clone());
-    let _ = write_json(&kb_dir.join("github_sources.json"), &Value::Array(sources));
-    Json(info).into_response()
-}
-
-pub async fn kb_list_github_sources_handler(
-    paths: RuntimePaths,
-    user: CurrentUser,
-    kb_name: String,
-) -> Response {
-    let kb_name = match safe_kb_name(&kb_name) {
-        Ok(n) => n,
-        Err((st, m)) => return err_resp(st, m),
-    };
-    let kb_dir = paths
-        .knowledge_bases_dir_for_user(&user.id, user.is_admin())
-        .join(&kb_name);
-    Json(load_kb_list(&kb_dir, "github_sources.json")).into_response()
-}
-
-pub async fn kb_delete_github_source_handler(
-    paths: RuntimePaths,
-    user: CurrentUser,
-    kb_name: String,
-    source_id: String,
-) -> Response {
-    let kb_name = match safe_kb_name(&kb_name) {
-        Ok(n) => n,
-        Err((st, m)) => return err_resp(st, m),
-    };
-    let kb_dir = paths
-        .knowledge_bases_dir_for_user(&user.id, user.is_admin())
-        .join(&kb_name);
-    let mut sources = load_kb_list(&kb_dir, "github_sources.json");
-    let before = sources.len();
-    sources.retain(|s| s["id"].as_str() != Some(source_id.as_str()));
-    if sources.len() == before {
-        return err_resp(StatusCode::NOT_FOUND, "Source not found");
-    }
-    let _ = write_json(&kb_dir.join("github_sources.json"), &Value::Array(sources));
-    Json(json!({ "message": "Removed", "source_id": source_id })).into_response()
-}
-
-pub async fn kb_sync_github_sources_handler(
-    paths: RuntimePaths,
-    user: CurrentUser,
-    kb_name: String,
-) -> Response {
-    let kb_name = match safe_kb_name(&kb_name) {
-        Ok(n) => n,
-        Err((st, m)) => return err_resp(st, m),
-    };
-    let kb_dir = paths
-        .knowledge_bases_dir_for_user(&user.id, user.is_admin())
-        .join(&kb_name);
-    let sources = load_kb_list(&kb_dir, "github_sources.json");
-    Json(json!({ "message": format!("Checked {} GitHub source(s)", sources.len()), "results": [] }))
-        .into_response()
-}
+pub use crate::kb_github_sync::{
+    AddGithubSourcePayload, ImportGithubBatchPayload, PreviewGithubSourcePayload,
+    SyncGithubSourcesPayload, kb_add_github_source_handler, kb_delete_github_source_handler,
+    kb_import_github_batch_handler, kb_list_github_sources_handler,
+    kb_preview_github_source_handler, kb_sync_github_sources_handler,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct AddWebSourcePayload {

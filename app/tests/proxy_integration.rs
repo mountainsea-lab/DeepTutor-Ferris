@@ -8100,6 +8100,7 @@ async fn handles_phase5d_standalone_kb_petgraph_chunks_3way_hybrid_pipelines_and
         .await
         .unwrap();
     let gh_id = gh["id"].as_str().unwrap().to_string();
+    assert_eq!(gh["repo"], "HKUDS/DeepTutor");
     let gh_list: Value = client
         .get(format!(
             "http://{server}/api/knowledge-bases/ml-graph-kb/github-sources"
@@ -8111,6 +8112,23 @@ async fn handles_phase5d_standalone_kb_petgraph_chunks_3way_hybrid_pipelines_and
         .await
         .unwrap();
     assert_eq!(gh_list.as_array().unwrap().len(), 1);
+    let gh_preview_bad = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/github-source/preview"
+        ))
+        .json(&json!({ "repo": "invalid-repo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gh_preview_bad.status(), StatusCode::BAD_REQUEST);
+    let gh_batch_missing = client
+        .post(format!(
+            "http://{server}/api/knowledge-bases/ml-graph-kb/github-source/gh_missing/import-batch"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gh_batch_missing.status(), StatusCode::NOT_FOUND);
     let gh_del = client
         .delete(format!(
             "http://{server}/api/knowledge-bases/ml-graph-kb/github-source/{gh_id}"

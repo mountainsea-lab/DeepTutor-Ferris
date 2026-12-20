@@ -15,6 +15,7 @@ pub mod dashboard_calendar_routes;
 pub mod files_routes;
 pub mod imports;
 pub mod kb_advanced_routes;
+pub mod kb_github_sync;
 pub mod kb_routes;
 pub mod learning_journal_routes;
 pub mod learning_reading_routes;

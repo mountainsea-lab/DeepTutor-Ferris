@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 const DEFAULT_RAG_PROVIDER: &str = "llamaindex";
-const LARGE_UPLOAD_BG_THRESHOLD_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const LARGE_UPLOAD_BG_THRESHOLD_BYTES: usize = 5 * 1024 * 1024;
 const KNOWN_RAG_PROVIDERS: &[&str] = &[
     "rust_hybrid",
     "llamaindex",
@@ -1085,7 +1085,7 @@ pub async fn create_kb_multipart_handler(
     .into_response()
 }
 
-fn write_kb_indexing_progress(
+pub(crate) fn write_kb_indexing_progress(
     kb_dir: &Path,
     kb_name: &str,
     task_id: &str,
@@ -1131,7 +1131,7 @@ fn write_kb_indexing_progress(
 /// `VLM` / `Xberg` / `rust_builtin`) for newly uploaded files, persist high-fidelity Markdown
 /// caches under `<kb_dir>/parsed/`, synchronize the native SQLite `HybridRagIndex`, and push
 /// documents into any configured external `EdgeQuake` / `lightrag-server` engine.
-async fn run_kb_parse_and_sync(
+pub(crate) async fn run_kb_parse_and_sync(
     paths: &RuntimePaths,
     kb_dir: &Path,
     kb_name: &str,

@@ -997,6 +997,28 @@ pub(crate) async fn parse_json_body<T: serde::de::DeserializeOwned>(
     })
 }
 
+pub(crate) async fn parse_optional_json_body<T: serde::de::DeserializeOwned + Default>(
+    req: Request,
+) -> Result<T, Response> {
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024).await else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Invalid request body" })),
+        )
+            .into_response());
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&bytes).map_err(|err| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "detail": format!("{err}") })),
+        )
+            .into_response()
+    })
+}
+
 async fn route_get_settings_ui(State(state): State<AppState>, req: Request) -> Response {
     if unit_killed_to_original("SETTINGS_UI") {
         return original::proxy(State(state.original), req).await;
