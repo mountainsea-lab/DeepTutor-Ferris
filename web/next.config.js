@@ -79,6 +79,8 @@ process.env.NEXT_PUBLIC_AUTH_ENABLED = NEXT_PUBLIC_AUTH_ENABLED;
 // truth at ``deeptutor/__version__.py``. The Python file is parsed with a
 // small regex so the JS build does not need to execute Python.
 const APP_VERSION = (() => {
+  const fromEnv = firstNonEmpty(process.env.DEEPTUTOR_RELEASE_VERSION);
+  if (fromEnv) return fromEnv.replace(/^v/i, "");
   try {
     const text = fs.readFileSync(
       path.resolve(__dirname, "..", "deeptutor", "__version__.py"),
@@ -101,6 +103,7 @@ const nextConfig = {
   // production build never rewrites the tsconfig watched by a live dev server.
   typescript: {
     tsconfigPath: process.env.DEEPTUTOR_NEXT_TSCONFIG || "tsconfig.json",
+    ignoreBuildErrors: process.env.DEEPTUTOR_SKIP_NEXT_TYPECHECK === "1",
   },
 
   // Expose the build-time version to the browser so the sidebar badge

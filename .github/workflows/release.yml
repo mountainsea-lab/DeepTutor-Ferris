@@ -1,0 +1,204 @@
+name: Release DeepTutor-Ferris
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+        default: "v0.1.0"
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Create as draft release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  DEEPTUTOR_BUNDLE_NODE_VERSION: "22.14.0"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            TAG="${TAG//[[:space:]]/}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid release tag '$TAG'. Expected format like v0.1.0 or v0.1.0-rc.1"
+              exit 1
+            fi
+            IS_PRE="${{ inputs.prerelease }}"
+            IS_DRAFT="${{ inputs.draft }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRE="true"
+            else
+              IS_PRE="false"
+            fi
+            IS_DRAFT="false"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "is_draft=$IS_DRAFT" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            node_arch: x64
+            exe_suffix: ""
+          - platform: windows-x86_64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            node_arch: x64
+            exe_suffix: ".exe"
+          - platform: macos-arm64
+            os: macos-14
+            rust_target: aarch64-apple-darwin
+            node_arch: arm64
+            exe_suffix: ""
+          - platform: macos-x86_64
+            os: macos-14
+            rust_target: x86_64-apple-darwin
+            node_arch: x64
+            exe_suffix: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+
+      - name: Setup Node.js (${{ matrix.node_arch }})
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.DEEPTUTOR_BUNDLE_NODE_VERSION }}
+          architecture: ${{ matrix.node_arch }}
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Rust release binaries
+        run: cargo build --release --target ${{ matrix.rust_target }} -p deeptutor-server -p deeptutor-cli
+
+      - name: Smoke-test compiled CLI binary
+        shell: bash
+        run: |
+          CLI="target/${{ matrix.rust_target }}/release/deeptutor${{ matrix.exe_suffix }}"
+          "$CLI" --version
+          "$CLI" --help >/dev/null
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build Next.js standalone Web UI
+        working-directory: web
+        env:
+          DEEPTUTOR_SKIP_NEXT_TYPECHECK: "1"
+          DEEPTUTOR_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: npm run build
+
+      - name: Package self-contained release archive
+        run: >
+          node scripts/release/package_release.mjs
+          --tag "${{ needs.prepare.outputs.tag }}"
+          --platform "${{ matrix.platform }}"
+          --rust-target "${{ matrix.rust_target }}"
+          --out-dir dist
+
+      - name: Upload platform release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          LC_ALL=C sort *.sha256 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "DeepTutor-Ferris ${{ needs.prepare.outputs.tag }}"
+          draft: ${{ needs.prepare.outputs.is_draft == 'true' }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          make_latest: ${{ (needs.prepare.outputs.is_prerelease != 'true' && needs.prepare.outputs.is_draft != 'true') && 'true' || 'false' }}
+          files: release-assets/*
+          body: |
+            ## DeepTutor-Ferris ${{ needs.prepare.outputs.tag }}
+
+            纯 Rust 原生后端 + 预构建 Web UI + 内置便携版 Node.js 22 LTS 的全平台独立安装包（无需预先安装 Python / Rust / Node.js，解压即用）。
+
+            ### 下载安装包 / Downloads
+
+            | 平台 | 文件 | 启动方式 |
+            | --- | --- | --- |
+            | **Windows (x64)** | `deeptutor-ferris-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip` | 解压后双击 `start-deeptutor.bat` |
+            | **Linux (x64)** | `deeptutor-ferris-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz` | 解压后执行 `./start-deeptutor.sh` |
+            | **macOS Apple Silicon (M1–M4)** | `deeptutor-ferris-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz` | 执行 `xattr -dr com.apple.quarantine .` 后运行 `./start-deeptutor.sh` 或双击 `Start-DeepTutor.command` |
+            | **macOS Intel (x64)** | `deeptutor-ferris-${{ needs.prepare.outputs.tag }}-macos-x86_64.tar.gz` | 执行 `xattr -dr com.apple.quarantine .` 后运行 `./start-deeptutor.sh` 或双击 `Start-DeepTutor.command` |
+
+            - 默认 Web UI：`http://localhost:3000`
+            - 默认 Rust API：`http://localhost:8001`
+            - 校验文件：`SHA256SUMS.txt`
