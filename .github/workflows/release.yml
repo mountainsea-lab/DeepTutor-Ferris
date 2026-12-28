@@ -75,29 +75,29 @@ jobs:
       matrix:
         include:
           - platform: linux-x86_64
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             rust_target: x86_64-unknown-linux-gnu
             node_arch: x64
             exe_suffix: ""
           - platform: windows-x86_64
-            os: windows-latest
+            os: windows-2025
             rust_target: x86_64-pc-windows-msvc
             node_arch: x64
             exe_suffix: ".exe"
           - platform: macos-arm64
-            os: macos-14
+            os: macos-15
             rust_target: aarch64-apple-darwin
             node_arch: arm64
             exe_suffix: ""
           - platform: macos-x86_64
-            os: macos-14
+            os: macos-15-intel
             rust_target: x86_64-apple-darwin
             node_arch: x64
             exe_suffix: ""
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@stable
@@ -110,7 +110,7 @@ jobs:
           key: release-${{ matrix.platform }}
 
       - name: Setup Node.js (${{ matrix.node_arch }})
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ env.DEEPTUTOR_BUNDLE_NODE_VERSION }}
           architecture: ${{ matrix.node_arch }}
@@ -129,7 +129,7 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: web
-        run: npm ci
+        run: npm ci --legacy-peer-deps
 
       - name: Build Next.js standalone Web UI
         working-directory: web
@@ -188,9 +188,20 @@ jobs:
           body: |
             ## DeepTutor-Ferris ${{ needs.prepare.outputs.tag }}
 
-            纯 Rust 原生后端 + 预构建 Web UI + 内置便携版 Node.js 22 LTS 的全平台独立安装包（无需预先安装 Python / Rust / Node.js，解压即用）。
+            纯 Rust 原生后端（内嵌 RAG / GraphRAG / PDF 高精度解析 / 多渠道 IM 机器人）+ 预构建 Web UI + 内置便携版 Node.js 22 LTS。**无需预先安装 Python、Rust 或 Node.js，开箱即用。**
 
-            ### 下载安装包 / Downloads
+            ### 1. 原生桌面客户端安装器（Tauri 2，推荐普通用户）
+
+            进程内直连 Rust 后端 + 系统托盘常驻 + 独立原生窗口，双击安装即可使用：
+
+            | 平台 | 安装包 | 说明 |
+            | --- | --- | --- |
+            | **Windows (x64)** | `DeepTutor-Ferris-${{ needs.prepare.outputs.tag }}-windows-x64-setup.exe` / `.msi` | 双击安装（NSIS 含简体中文向导 / MSI 支持静默部署） |
+            | **macOS Apple Silicon (M1–M4)** | `DeepTutor-Ferris-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg` | 拖入 Applications；未公证签名可执行 `xattr -cr /Applications/DeepTutor-Ferris.app` |
+            | **macOS Intel (x64)** | `DeepTutor-Ferris-${{ needs.prepare.outputs.tag }}-macos-x64.dmg` | 拖入 Applications；未公证签名可执行 `xattr -cr /Applications/DeepTutor-Ferris.app` |
+            | **Linux (x64)** | `DeepTutor-Ferris-${{ needs.prepare.outputs.tag }}-linux-x64.AppImage` / `.deb` | `chmod +x *.AppImage && ./*.AppImage` 或 `sudo apt install ./*.deb` |
+
+            ### 2. 免安装便携包（解压即用 + 完整 `deeptutor` CLI）
 
             | 平台 | 文件 | 启动方式 |
             | --- | --- | --- |
@@ -199,6 +210,13 @@ jobs:
             | **macOS Apple Silicon (M1–M4)** | `deeptutor-ferris-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz` | 执行 `xattr -dr com.apple.quarantine .` 后运行 `./start-deeptutor.sh` 或双击 `Start-DeepTutor.command` |
             | **macOS Intel (x64)** | `deeptutor-ferris-${{ needs.prepare.outputs.tag }}-macos-x86_64.tar.gz` | 执行 `xattr -dr com.apple.quarantine .` 后运行 `./start-deeptutor.sh` 或双击 `Start-DeepTutor.command` |
 
+            ### 3. Docker 多架构镜像（Linux `amd64` / `arm64`，推荐服务器 / NAS 部署）
+
+            ```bash
+            docker pull ghcr.io/mountainsea-lab/deeptutor-ferris:${{ needs.prepare.outputs.tag }}
+            docker run -d --name deeptutor-ferris -p 3000:3000 -p 8001:8001 -v ./data:/app/data ghcr.io/mountainsea-lab/deeptutor-ferris:${{ needs.prepare.outputs.tag }}
+            ```
+
             - 默认 Web UI：`http://localhost:3000`
             - 默认 Rust API：`http://localhost:8001`
-            - 校验文件：`SHA256SUMS.txt`
+            - 校验文件：`SHA256SUMS.txt`（便携包）、`SHA256SUMS-DESKTOP.txt`（桌面安装器）

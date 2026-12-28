@@ -1,0 +1,253 @@
+name: Release Desktop Installers (Tauri 2)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach desktop installers to (e.g. v0.1.0)"
+        required: true
+        type: string
+        default: "v0.1.0"
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Create as draft release (only when creating a new release)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-tauri-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  DEEPTUTOR_BUNDLE_NODE_VERSION: "22.14.0"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            TAG="${TAG//[[:space:]]/}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid release tag '$TAG'. Expected format like v0.1.0 or v0.1.0-rc.1"
+              exit 1
+            fi
+            IS_PRE="${{ inputs.prerelease }}"
+            IS_DRAFT="${{ inputs.draft }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRE="true"
+            else
+              IS_PRE="false"
+            fi
+            IS_DRAFT="false"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "is_draft=$IS_DRAFT" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-2025
+            rust_target: x86_64-pc-windows-msvc
+            node_arch: x64
+            bundles: nsis,msi
+            prerelease_bundles: nsis
+          - platform: macos-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            node_arch: arm64
+            bundles: dmg
+            prerelease_bundles: dmg
+          - platform: macos-x86_64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            node_arch: x64
+            bundles: dmg
+            prerelease_bundles: dmg
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            node_arch: x64
+            bundles: deb,appimage
+            prerelease_bundles: deb,appimage
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Linux Tauri 2 system dependencies
+        if: matrix.platform == 'linux-x86_64'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install Rust toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo artifacts (desktop-tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop-tauri -> target"
+          key: desktop-tauri-${{ matrix.platform }}
+
+      - name: Setup Node.js (${{ matrix.node_arch }})
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.DEEPTUTOR_BUNDLE_NODE_VERSION }}
+          architecture: ${{ matrix.node_arch }}
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci --legacy-peer-deps
+
+      - name: Build Next.js standalone Web UI (dynamic desktop port placeholders)
+        working-directory: web
+        env:
+          NEXT_PUBLIC_API_BASE: "__NEXT_PUBLIC_API_BASE_PLACEHOLDER__"
+          NEXT_PUBLIC_AUTH_ENABLED: "__NEXT_PUBLIC_AUTH_ENABLED_PLACEHOLDER__"
+          DEEPTUTOR_SKIP_NEXT_TYPECHECK: "1"
+          DEEPTUTOR_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: npm run build
+
+      - name: Stage bundled Web UI + portable Node.js for Tauri 2
+        run: >
+          node scripts/release/prepare_tauri_resources.mjs
+          --platform "${{ matrix.platform }}"
+          --version "${{ needs.prepare.outputs.version }}"
+
+      - name: Build Tauri 2 native installers
+        working-directory: apps/desktop-tauri
+        shell: bash
+        env:
+          CI: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          if [ "${{ needs.prepare.outputs.is_prerelease }}" = "true" ]; then
+            BUNDLES="${{ matrix.prerelease_bundles }}"
+          else
+            BUNDLES="${{ matrix.bundles }}"
+          fi
+          npx --yes @tauri-apps/cli@2 build \
+            --target "${{ matrix.rust_target }}" \
+            --bundles "$BUNDLES"
+
+      - name: Collect and checksum native installers
+        run: >
+          node scripts/release/collect_tauri_artifacts.mjs
+          --tag "${{ needs.prepare.outputs.tag }}"
+          --platform "${{ matrix.platform }}"
+          --rust-target "${{ matrix.rust_target }}"
+          --out-dir dist-desktop
+
+      - name: Upload desktop installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: dist-desktop/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download desktop installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: desktop-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS-DESKTOP.txt
+        shell: bash
+        run: |
+          cd desktop-assets
+          LC_ALL=C sort *.sha256 > SHA256SUMS-DESKTOP.txt
+          rm -f *.sha256
+          ls -lh
+          cat SHA256SUMS-DESKTOP.txt
+
+      - name: Attach desktop installers to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRE: ${{ needs.prepare.outputs.is_prerelease }}
+          IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+
+          # Ensure release exists (retry-safe if portable release.yml runs concurrently).
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            CREATE_ARGS=(
+              "$TAG"
+              --repo "${{ github.repository }}"
+              --title "DeepTutor-Ferris $TAG"
+              --generate-notes
+            )
+            if [ "$IS_PRE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if [ "$IS_DRAFT" = "true" ]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            gh release create "${CREATE_ARGS[@]}" || gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null
+          fi
+
+          # Upload all Tauri 2 installers and SHA256SUMS-DESKTOP.txt with retry.
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" desktop-assets/* --repo "${{ github.repository }}" --clobber; then
+              exit 0
+            fi
+            echo "Upload attempt $attempt failed; retrying in 5s..."
+            sleep 5
+          done
+          exit 1

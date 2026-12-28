@@ -1,0 +1,31 @@
+# Git & editor files
+.git/
+.github/
+.gitignore
+.vscode/
+.idea/
+
+# Rust build caches & local data
+target/
+dist/
+dist-desktop/
+data/
+logs/
+*.log
+
+# Desktop Tauri shell (excluded from headless Docker build)
+apps/desktop-tauri/
+
+# Frontend build outputs & local node_modules
+web/node_modules/
+web/.next/
+web/.next-*/
+web/out/
+web/playwright-report/
+web/test-results/
+
+# Documentation & local env secrets
+docs/
+.env
+.env.*
+!.env.example

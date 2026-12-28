@@ -1,40 +1,34 @@
-# Standalone pure-Rust DeepTutor stack (zero Python backend required).
-# Copy to `docker-compose.yml` in the extracted standalone repository.
-
 services:
-  deeptutor-server:
+  deeptutor-ferris:
+    # For prebuilt multi-arch images from GitHub Container Registry, comment out `build:`
+    # and uncomment `image:` below:
+    # image: ghcr.io/mountainsea-lab/deeptutor-ferris:latest
     build:
       context: .
       dockerfile: Dockerfile
-    ports:
-      - "${PORT:-8001}:8001"
-    environment:
-      DEEPTUTOR_STANDALONE_RUST: "1"
-      DEEPTUTOR_HOME: "/var/lib/deeptutor"
-      PORT: "8001"
-      # Optional dual-mode external HTTP sidecars (built-in Rust engines run by default):
-      # DEEPTUTOR_LIGHTRAG_URL: "http://lightrag:9621"
-      # DEEPTUTOR_GRAPHRAG_URL: "http://graphrag:8080"
-      # DEEPTUTOR_DOC_PARSER_URL: "http://docling:5001"
-      # Optional permanent external runtimes:
-      # DEEPTUTOR_MANIM_PYTHON: "/opt/manim/bin/python"
-    volumes:
-      - deeptutor_data:/var/lib/deeptutor
+      args:
+        APP_VERSION: ${APP_VERSION:-local}
+    container_name: deeptutor-ferris
     restart: unless-stopped
-
-  # Optional untouched Next.js frontend (`web/`):
-  # web:
-  #   image: node:22-bookworm-slim
-  #   working_dir: /web
-  #   volumes:
-  #     - ./web:/web
-  #   command: sh -c "npm ci --legacy-peer-deps && npm run build && npm run start -- -p 3782"
-  #   environment:
-  #     NEXT_PUBLIC_API_BASE: "http://localhost:8001"
-  #   ports:
-  #     - "3782:3782"
-  #   depends_on:
-  #     - deeptutor-server
-
-volumes:
-  deeptutor_data:
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+      - "${BACKEND_PORT:-8001}:8001"
+    volumes:
+      - ./data:/app/data
+    environment:
+      DEEPTUTOR_HOME: /app
+      DEEPTUTOR_STANDALONE_RUST: "1"
+      BACKEND_PORT: "8001"
+      FRONTEND_PORT: "3000"
+      TZ: ${TZ:-Asia/Shanghai}
+      # Optional outbound proxy / GitHub API token for large GitHub textbook imports:
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

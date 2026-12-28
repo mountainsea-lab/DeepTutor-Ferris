@@ -1,6 +1,11 @@
 # Rust build artifacts
 /target/
 /dist/
+/dist-desktop/
+/apps/desktop-tauri/target/
+/apps/desktop-tauri/gen/
+/apps/desktop-tauri/resources/web/
+/apps/desktop-tauri/resources/runtime/
 **/*.rs.bk
 
 # Runtime data & local secrets
