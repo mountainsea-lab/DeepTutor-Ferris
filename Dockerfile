@@ -16,6 +16,7 @@ COPY crates ./crates
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
     cargo build --release -p deeptutor-server -p deeptutor-cli \
     && mkdir -p /out \
     && cp /src/target/release/deeptutor-server /out/deeptutor-server \

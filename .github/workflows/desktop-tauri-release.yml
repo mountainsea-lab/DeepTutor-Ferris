@@ -1,16 +1,20 @@
 name: Release Desktop Installers (Tauri 2)
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  # Staggered execution: automatically runs right after `Release DeepTutor-Ferris`
+  # finishes on a v*.*.* tag push so both pipelines never compete for scarce macOS
+  # runners or race to create the same GitHub Release.
+  workflow_run:
+    workflows: ["Release DeepTutor-Ferris"]
+    types:
+      - completed
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach desktop installers to (e.g. v0.1.0)"
+        description: "Release tag to build and attach desktop installers to (e.g. v0.1.2)"
         required: true
         type: string
-        default: "v0.1.0"
+        default: "v0.1.2"
       prerelease:
         description: "Mark as pre-release"
         required: false
@@ -26,19 +30,26 @@ permissions:
   contents: write
 
 concurrency:
-  group: desktop-tauri-release-${{ github.ref }}
+  group: desktop-tauri-release-${{ github.event.workflow_run.head_branch || inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   DEEPTUTOR_BUNDLE_NODE_VERSION: "22.14.0"
 
 jobs:
   prepare:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v') &&
+       github.event.workflow_run.conclusion != 'cancelled')
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       is_draft: ${{ steps.meta.outputs.is_draft }}
     steps:
@@ -50,13 +61,19 @@ jobs:
             TAG="${{ inputs.tag }}"
             TAG="${TAG//[[:space:]]/}"
             if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::Invalid release tag '$TAG'. Expected format like v0.1.0 or v0.1.0-rc.1"
+              echo "::error::Invalid release tag '$TAG'. Expected format like v0.1.2 or v0.1.2-rc.1"
               exit 1
             fi
+            CHECKOUT_REF="${GITHUB_SHA}"
             IS_PRE="${{ inputs.prerelease }}"
             IS_DRAFT="${{ inputs.draft }}"
           else
-            TAG="${GITHUB_REF_NAME}"
+            TAG="${{ github.event.workflow_run.head_branch }}"
+            CHECKOUT_REF="${{ github.event.workflow_run.head_sha }}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Unexpected tag from workflow_run: '$TAG'"
+              exit 1
+            fi
             if [[ "$TAG" == *-* ]]; then
               IS_PRE="true"
             else
@@ -67,6 +84,7 @@ jobs:
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
           echo "is_draft=$IS_DRAFT" >> "$GITHUB_OUTPUT"
 
@@ -96,7 +114,9 @@ jobs:
             bundles: dmg
             prerelease_bundles: dmg
           - platform: linux-x86_64
-            os: ubuntu-24.04
+            # Tauri v2 officially recommends Ubuntu 22.04 (glibc 2.35) for AppImage bundling
+            # so linuxdeploy succeeds reliably and the AppImage runs across modern distros.
+            os: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
             node_arch: x64
             bundles: deb,appimage
@@ -105,6 +125,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
 
       - name: Install Linux Tauri 2 system dependencies
         if: matrix.platform == 'linux-x86_64'
@@ -113,6 +135,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libglib2.0-dev \
             build-essential \
             curl \
             wget \
@@ -121,7 +145,10 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            libfuse2 \
+            xdg-utils \
+            desktop-file-utils
 
       - name: Install Rust toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@stable
@@ -144,7 +171,16 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: web
-        run: npm ci --legacy-peer-deps
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if npm ci --legacy-peer-deps --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000; then
+              exit 0
+            fi
+            echo "npm ci attempt $attempt failed; retrying in 10s..."
+            sleep 10
+          done
+          exit 1
 
       - name: Build Next.js standalone Web UI (dynamic desktop port placeholders)
         working-directory: web
@@ -170,12 +206,16 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
         run: |
+          if [ "${{ matrix.platform }}" = "linux-x86_64" ]; then
+            export ARCH=x86_64
+          fi
           if [ "${{ needs.prepare.outputs.is_prerelease }}" = "true" ]; then
             BUNDLES="${{ matrix.prerelease_bundles }}"
           else
             BUNDLES="${{ matrix.bundles }}"
           fi
           npx --yes @tauri-apps/cli@2 build \
+            --verbose \
             --target "${{ matrix.rust_target }}" \
             --bundles "$BUNDLES"
 
@@ -225,7 +265,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Ensure release exists (retry-safe if portable release.yml runs concurrently).
+          # Ensure release exists (normally already created by Release DeepTutor-Ferris).
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             CREATE_ARGS=(
               "$TAG"

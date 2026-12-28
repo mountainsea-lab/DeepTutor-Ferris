@@ -81,6 +81,31 @@ function runOrThrow(cmd, args, opts = {}) {
   }
 }
 
+function windowsBsdtarPath() {
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const candidate = path.join(sysRoot, "System32", "tar.exe");
+  return existsSync(candidate) ? candidate : null;
+}
+
+function extractZip(archivePath, extractDir) {
+  const bsdtar = process.platform === "win32" ? windowsBsdtarPath() : null;
+  if (bsdtar) {
+    runOrThrow(bsdtar, ["-xf", archivePath, "-C", extractDir]);
+    return;
+  }
+  if (process.platform === "win32") {
+    const src = archivePath.replaceAll("'", "''");
+    const dst = extractDir.replaceAll("'", "''");
+    runOrThrow("powershell", [
+      "-NoProfile",
+      "-Command",
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${src}', '${dst}')`,
+    ]);
+    return;
+  }
+  runOrThrow("unzip", ["-q", "-o", archivePath, "-d", extractDir]);
+}
+
 function sha256File(filePath) {
   const hash = createHash("sha256");
   hash.update(readFileSync(filePath));
@@ -119,11 +144,7 @@ async function bundlePortableNode(spec, runtimeDir, tmpDir) {
   const extractDir = path.join(tmpDir, "extract");
   mkdirSync(extractDir, { recursive: true });
   if (archiveName.endsWith(".zip")) {
-    runOrThrow("powershell", [
-      "-NoProfile",
-      "-Command",
-      `Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${extractDir.replaceAll("'", "''")}' -Force`,
-    ]);
+    extractZip(archivePath, extractDir);
   } else {
     runOrThrow("tar", ["-xf", archivePath, "-C", extractDir]);
   }
