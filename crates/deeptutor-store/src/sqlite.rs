@@ -587,6 +587,39 @@ impl SqliteSessionStore {
         Ok(chain)
     }
 
+    /// Transition abandoned `queued`/`running` turns owned by dead workers whose `updated_at`
+    /// is older than `stale_after_secs` into a cleanly retryable `failed` state.
+    pub fn fail_stale_active_turns(
+        &self,
+        current_owner_id: &str,
+        stale_after_secs: f64,
+    ) -> Result<usize, StoreError> {
+        let now = now_unix_secs();
+        let cutoff = now - stale_after_secs.max(1.0);
+        let conn = self.connect()?;
+        let affected = conn.execute(
+            "UPDATE turns
+             SET status = 'failed',
+                 error = CASE
+                     WHEN TRIM(error) = '' THEN 'Turn interrupted because the server restarted or the upstream stream stalled.'
+                     ELSE error
+                 END,
+                 failure_code = CASE
+                     WHEN TRIM(failure_code) = '' THEN 'interrupted'
+                     ELSE failure_code
+                 END,
+                 retryable = 1,
+                 finished_at = COALESCE(finished_at, ?1),
+                 updated_at = ?1,
+                 state_version = state_version + 1
+             WHERE status IN ('queued', 'running')
+               AND owner_id != ?2
+               AND updated_at < ?3",
+            params![now, current_owner_id, cutoff],
+        )?;
+        Ok(affected)
+    }
+
     pub fn list_active_turns(&self, session_id: &str) -> Result<Vec<TurnRecord>, StoreError> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(

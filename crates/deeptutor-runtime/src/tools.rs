@@ -1204,7 +1204,7 @@ impl NativeTool for RagTool {
             if query.is_empty() {
                 return ToolOutput::err("rag requires a non-empty `query`.");
             }
-            let kb_name = args
+            let raw_kb_name = args
                 .get("kb_name")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -1212,10 +1212,15 @@ impl NativeTool for RagTool {
                 .map(str::to_string)
                 .or_else(|| ctx.knowledge_bases.first().cloned())
                 .unwrap_or_default();
+            let kb_name = deeptutor_rag::index::normalize_kb_ref_name(&raw_kb_name);
             if kb_name.is_empty() {
                 return ToolOutput::err("rag requires an explicit or attached `kb_name`.");
             }
-            if !ctx.knowledge_bases.is_empty() && !ctx.knowledge_bases.iter().any(|k| k == &kb_name)
+            if !ctx.knowledge_bases.is_empty()
+                && !ctx
+                    .knowledge_bases
+                    .iter()
+                    .any(|k| deeptutor_rag::index::normalize_kb_ref_name(k) == kb_name)
             {
                 return ToolOutput::err(format!(
                     "Knowledge base '{kb_name}' is not attached to this turn."
@@ -1242,10 +1247,12 @@ impl NativeTool for RagTool {
                 Err(e) => return ToolOutput::err(format!("Failed opening KB index: {e}")),
             };
             let embedder = deeptutor_rag::embedder::resolve_active_embedding(&ctx.paths);
-            let _ = tokio::select! {
-                () = ctx.cancel.cancelled() => return ToolOutput::err("rag cancelled"),
-                res = index.sync_kb_directory(&kb_dir, &ctx.http, embedder.as_ref()) => res,
-            };
+            if index.chunk_count().unwrap_or(0) == 0 {
+                let _ = tokio::select! {
+                    () = ctx.cancel.cancelled() => return ToolOutput::err("rag cancelled"),
+                    res = index.sync_kb_directory(&kb_dir, &ctx.http, embedder.as_ref()) => res,
+                };
+            }
             let search = tokio::select! {
                 () = ctx.cancel.cancelled() => return ToolOutput::err("rag cancelled"),
                 res = index.search(&kb_name, &query, mode, top_k, &ctx.http, embedder.as_ref()) => res,
@@ -1253,9 +1260,32 @@ impl NativeTool for RagTool {
             match search {
                 Ok(res) => {
                     if res.hits.is_empty() {
+                        let docs = index.list_indexed_documents().unwrap_or_default();
+                        let doc_summary = if docs.is_empty() {
+                            let raw_files = deeptutor_rag::index::list_kb_raw_filenames(&kb_dir);
+                            if raw_files.is_empty() {
+                                "The knowledge base currently has no uploaded files.".to_string()
+                            } else {
+                                format!(
+                                    "Files in KB (not yet indexed into text chunks): {}",
+                                    raw_files.join(", ")
+                                )
+                            }
+                        } else {
+                            let names: Vec<String> = docs
+                                .iter()
+                                .map(|d| format!("{} ({} chunks)", d.filename, d.chunk_count))
+                                .collect();
+                            format!(
+                                "Indexed documents in KB '{}' ({} total): {}",
+                                kb_name,
+                                docs.len(),
+                                names.join("; ")
+                            )
+                        };
                         return ToolOutput {
                             content: format!(
-                                "No matching passages found in KB '{kb_name}' for query: {query}"
+                                "No matching passages found in KB '{kb_name}' for query: {query}\n{doc_summary}"
                             ),
                             sources: Vec::new(),
                             metadata: json!({
@@ -1263,6 +1293,7 @@ impl NativeTool for RagTool {
                                 "provider": res.provider,
                                 "mode": res.mode,
                                 "hits": 0,
+                                "indexed_documents": docs.len(),
                             }),
                             success: true,
                             pause_for_user: None,

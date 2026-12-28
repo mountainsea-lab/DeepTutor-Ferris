@@ -74,6 +74,52 @@ pub struct SyncStats {
     pub embedded_chunks: usize,
 }
 
+/// Strip namespace prefixes (`admin:kb:`, `user:kb:`, `account:kb:`, `workspace:<id>:kb:`)
+/// from a frontend knowledge-base reference so callers can safely resolve local KB directories.
+pub fn normalize_kb_ref_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for prefix in ["admin:kb:", "user:kb:", "account:kb:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("workspace:")
+        && let Some((_, kb)) = rest.split_once(":kb:")
+    {
+        return kb.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Summary of an indexed document inside `<kb_dir>/rust_rag_index.db`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedDocumentSummary {
+    pub doc_id: String,
+    pub filename: String,
+    pub format: String,
+    pub char_count: i64,
+    pub chunk_count: usize,
+}
+
+/// Metadata-only listing of files under `<kb_dir>/raw/` (POSIX relative paths, no file reads).
+pub fn list_kb_raw_filenames(kb_dir: &Path) -> Vec<String> {
+    let raw_dir = kb_dir.join("raw");
+    if !raw_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    collect_files_recursive(&raw_dir, &mut paths);
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            p.strip_prefix(&raw_dir)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
+}
+
 /// Returns `true` if `kb_dir` is a local standard DeepTutor KB directory that Rust can
 /// index and search directly (not an external pointer KB like Obsidian, IMA, Subagent, Kiwix, WeKnora).
 pub fn is_native_searchable_kb(kb_dir: &Path) -> bool {
@@ -281,6 +327,57 @@ impl HybridRagIndex {
         let conn = self.connect()?;
         let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM rag_chunks", [], |r| r.get(0))?;
         Ok(cnt.max(0) as usize)
+    }
+
+    /// List all indexed documents with their chunk counts from SQLite (metadata-only, <1 ms).
+    pub fn list_indexed_documents(&self) -> Result<Vec<IndexedDocumentSummary>, RagError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.doc_id, d.filename, d.format, d.char_count, COUNT(c.chunk_id)
+             FROM rag_documents d
+             LEFT JOIN rag_chunks c ON c.doc_id = d.doc_id
+             GROUP BY d.doc_id, d.filename, d.format, d.char_count
+             ORDER BY d.filename ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let chunk_cnt: i64 = r.get(4)?;
+            Ok(IndexedDocumentSummary {
+                doc_id: r.get(0)?,
+                filename: r.get(1)?,
+                format: r.get(2)?,
+                char_count: r.get(3)?,
+                chunk_count: chunk_cnt.max(0) as usize,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Load the opening chunks (title/preface/TOC) across indexed documents as fallback overview
+    /// context when a meta-question has no lexical overlap with body passages.
+    pub fn load_opening_chunks(&self, limit: usize) -> Result<Vec<RagHit>, RagError> {
+        let k = limit.clamp(1, 10) as i64;
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.chunk_id, c.doc_id, d.filename, c.chunk_index, c.text
+             FROM rag_chunks c
+             INNER JOIN rag_documents d ON d.doc_id = c.doc_id
+             ORDER BY c.chunk_index ASC, d.filename ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([k], |r| {
+            let text: String = r.get(4)?;
+            Ok(RagHit {
+                chunk_id: r.get(0)?,
+                doc_id: r.get(1)?,
+                filename: r.get(2)?,
+                chunk_index: r.get(3)?,
+                score: 0.0,
+                bm25_rank: None,
+                vector_rank: None,
+                snippet: text.chars().take(600).collect(),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn document_count(&self) -> Result<usize, RagError> {

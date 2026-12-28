@@ -29,7 +29,7 @@ use crate::capabilities::{
     run_visualize_pipeline,
 };
 use crate::llm_config::{
-    AdmissionDecision, ResolvedLlmProfile, check_native_admission, resolve_active_llm,
+    AdmissionDecision, ResolvedLlmProfile, check_native_admission_for_user, resolve_active_llm,
 };
 use crate::protocol::{
     ActiveTurnInfo, PROTOCOL_VERSION, StartTurnPayload, StreamEvent, StreamEventType,
@@ -187,8 +187,10 @@ impl TurnCoordinator {
         }
         let db_path = db_path_for_user(paths, user_id, is_admin);
         let sid = session_id.to_string();
+        let my_owner = self.owner_id.clone();
         let active = tokio::task::spawn_blocking(move || {
             let store = SqliteSessionStore::open(db_path).ok()?;
+            let _ = store.fail_stale_active_turns(&my_owner, 120.0);
             store.list_active_turns(&sid).ok()?.into_iter().next()
         })
         .await
@@ -304,11 +306,30 @@ impl TurnCoordinator {
         } else {
             String::new()
         };
-        let knowledge_bases: Vec<String> = payload
+        let raw_knowledge_bases: Vec<String> = payload
             .knowledge_bases
             .iter()
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
+            .collect();
+        let persisted_knowledge_bases: Vec<String> = payload
+            .config
+            .get("_persistent_knowledge_bases")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_else(|| raw_knowledge_bases.clone());
+        let mut seen_kbs = HashSet::new();
+        let knowledge_bases: Vec<String> = raw_knowledge_bases
+            .iter()
+            .map(|k| deeptutor_rag::index::normalize_kb_ref_name(k))
+            .filter(|k| !k.is_empty() && seen_kbs.insert(k.clone()))
             .collect();
         if !knowledge_bases.is_empty() && !mounted_tool_names.iter().any(|t| t == "rag") {
             mounted_tool_names.push("rag".to_string());
@@ -374,6 +395,7 @@ impl TurnCoordinator {
         let (store, session_id, turn_id, assistant_parent_id, history) =
             tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let store = SqliteSessionStore::open(db_path).map_err(|e| e.to_string())?;
+                let _ = store.fail_stale_active_turns(&owner_id, 120.0);
                 let session = match requested_sid {
                     Some(ref sid) => match store.get_session(sid).map_err(|e| e.to_string())? {
                         Some(existing) => existing,
@@ -393,9 +415,14 @@ impl TurnCoordinator {
                 };
                 let sid = session.id.clone();
 
-                // Persist capability & requested tools into preferences for later regenerate().
+                // Persist capability, requested tools & attached KBs into preferences so
+                // session reloads and regenerate() preserve the learner's active KB scope.
                 let mut pref_updates = Map::new();
                 pref_updates.insert("capability".to_string(), json!(cap_db));
+                pref_updates.insert(
+                    "knowledge_bases".to_string(),
+                    json!(persisted_knowledge_bases),
+                );
                 if let Some(ref ts) = tools_for_prefs {
                     pref_updates.insert("tools".to_string(), json!(ts));
                 }
@@ -473,7 +500,7 @@ impl TurnCoordinator {
                 }
                 if !kb_prompt_list.is_empty() {
                     full_sys.push_str(&format!(
-                        "\n\n<knowledge_bases>\nAttached knowledge bases: {}. Use the `rag` tool to search and ground your answer in these documents.\n</knowledge_bases>",
+                        "\n\n<knowledge_bases>\nAttached knowledge bases: {}. Ground your answer in the attached `<knowledge_base_context>` document catalog and retrieved passages, and call the `rag` tool when additional targeted lookup is helpful.\n</knowledge_bases>",
                         kb_prompt_list.join(", ")
                     ));
                 }
@@ -704,6 +731,7 @@ impl TurnCoordinator {
                         cancel,
                         pending_reply,
                         knowledge_bases,
+                        user_query: topic_raw,
                     })
                     .await
                 }
@@ -858,7 +886,13 @@ impl TurnCoordinator {
         };
 
         let profile = resolve_active_llm(&paths, payload.llm_selection.as_ref());
-        match check_native_admission(&payload, profile.as_ref()) {
+        match check_native_admission_for_user(
+            &payload,
+            profile.as_ref(),
+            &paths,
+            &user_id,
+            is_admin,
+        ) {
             AdmissionDecision::NativeRust => {
                 let llm = profile.expect("admitted profile");
                 let (session_id, turn_id) = self
@@ -1079,6 +1113,201 @@ struct TurnTaskArgs {
     cancel: CancellationToken,
     pending_reply: Arc<Mutex<Option<oneshot::Sender<String>>>>,
     knowledge_bases: Vec<String>,
+    user_query: String,
+}
+
+const MAX_AUTO_RAG_CONTEXT_CHARS: usize = 6_500;
+
+/// Build grounded document catalog + pre-retrieved passages for all attached knowledge bases.
+/// Ensures both tool-calling models and non-tool-calling OpenAI proxies receive the exact
+/// uploaded document list and relevant passages before generating their first token.
+async fn build_auto_rag_context_and_sources(args: &TurnTaskArgs) -> (String, Vec<Value>) {
+    if args.knowledge_bases.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let kb_root = args
+        .paths
+        .knowledge_bases_dir_for_user(&args.user_id, args.is_admin);
+    let embedder = deeptutor_rag::embedder::resolve_active_embedding(&args.paths);
+    let query = args.user_query.trim();
+    let per_kb_top_k = if args.knowledge_bases.len() == 1 {
+        5
+    } else {
+        3
+    };
+
+    let mut sections = Vec::new();
+    let mut sources = Vec::new();
+    let mut used_chars = 0usize;
+
+    for raw_kb in &args.knowledge_bases {
+        if args.cancel.is_cancelled() {
+            break;
+        }
+        let kb_name = deeptutor_rag::index::normalize_kb_ref_name(raw_kb);
+        if kb_name.is_empty() {
+            continue;
+        }
+        let kb_dir = kb_root.join(&kb_name);
+        if !kb_dir.is_dir() {
+            continue;
+        }
+        let Ok(index) = deeptutor_rag::index::HybridRagIndex::open_for_kb(&kb_dir) else {
+            continue;
+        };
+        if index.chunk_count().unwrap_or(0) == 0 {
+            let _ = tokio::select! {
+                () = args.cancel.cancelled() => break,
+                res = index.sync_kb_directory(&kb_dir, &args.client, embedder.as_ref()) => res,
+            };
+        }
+
+        let indexed_docs = index.list_indexed_documents().unwrap_or_default();
+        let raw_files = deeptutor_rag::index::list_kb_raw_filenames(&kb_dir);
+
+        let mut sec = format!("### Knowledge Base: {kb_name}\n");
+        if indexed_docs.is_empty() && raw_files.is_empty() {
+            sec.push_str("Documents: (none uploaded yet)\n");
+        } else {
+            if !indexed_docs.is_empty() {
+                sec.push_str(&format!("Indexed documents ({}):\n", indexed_docs.len()));
+                for doc in indexed_docs.iter().take(40) {
+                    sec.push_str(&format!(
+                        "- {} ({} chunks, {} chars)\n",
+                        doc.filename, doc.chunk_count, doc.char_count
+                    ));
+                }
+                if indexed_docs.len() > 40 {
+                    sec.push_str(&format!(
+                        "- ... and {} more documents\n",
+                        indexed_docs.len() - 40
+                    ));
+                }
+            }
+            let indexed_names: HashSet<&str> =
+                indexed_docs.iter().map(|d| d.filename.as_str()).collect();
+            let unindexed: Vec<&String> = raw_files
+                .iter()
+                .filter(|rel| {
+                    let fname = rel.rsplit('/').next().unwrap_or(rel.as_str());
+                    !indexed_names.contains(fname) && !indexed_names.contains(rel.as_str())
+                })
+                .collect();
+            if !unindexed.is_empty() {
+                sec.push_str(&format!(
+                    "Additional raw files ({}): {}\n",
+                    unindexed.len(),
+                    unindexed
+                        .iter()
+                        .take(20)
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+
+        let mut hits = if !query.is_empty() && index.chunk_count().unwrap_or(0) > 0 {
+            let search = tokio::select! {
+                () = args.cancel.cancelled() => break,
+                res = index.search(
+                    &kb_name,
+                    query,
+                    "hybrid",
+                    per_kb_top_k,
+                    &args.client,
+                    embedder.as_ref(),
+                ) => res,
+            };
+            search.map(|r| r.hits).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut used_overview_fallback = false;
+        if hits.is_empty() && index.chunk_count().unwrap_or(0) > 0 {
+            hits = index.load_opening_chunks(3).unwrap_or_default();
+            used_overview_fallback = !hits.is_empty();
+        }
+
+        if !hits.is_empty() {
+            if used_overview_fallback {
+                sec.push_str("\nDocument overview excerpts:\n");
+            } else {
+                sec.push_str("\nRetrieved passages matching the user's question:\n");
+            }
+            for (idx, h) in hits.iter().enumerate() {
+                let block = format!(
+                    "[{}] [{} #{}] (score={:.4})\n{}\n",
+                    idx + 1,
+                    h.filename,
+                    h.chunk_index,
+                    h.score,
+                    h.snippet
+                );
+                if used_chars + sec.len() + block.len() > MAX_AUTO_RAG_CONTEXT_CHARS {
+                    break;
+                }
+                sec.push_str(&block);
+                sources.push(json!({
+                    "type": "kb",
+                    "kb_name": kb_name,
+                    "title": h.filename,
+                    "source": h.doc_id,
+                    "chunk_id": h.chunk_id,
+                    "score": h.score,
+                    "snippet": h.snippet,
+                }));
+            }
+        }
+
+        used_chars += sec.len();
+        sections.push(sec);
+        if used_chars >= MAX_AUTO_RAG_CONTEXT_CHARS {
+            break;
+        }
+    }
+
+    if sections.is_empty() {
+        return (String::new(), Vec::new());
+    }
+
+    let prompt_block = format!(
+        "\n\n<knowledge_base_context>\n\
+The user attached the following knowledge base(s). Use the document catalog and retrieved passages below as your primary factual source, cite the document titles/filenames accurately when answering, and call the `rag` tool if you need additional passages. Do NOT claim you cannot access the attached knowledge base.\n\n\
+{}\n</knowledge_base_context>",
+        sections.join("\n")
+    );
+    (prompt_block, sources)
+}
+
+fn push_unique_sources(target: &mut Vec<Value>, incoming: &[Value]) -> Vec<Value> {
+    let mut existing_keys: HashSet<String> = target
+        .iter()
+        .filter_map(|s| {
+            s.get("chunk_id")
+                .or_else(|| s.get("source"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let mut added = Vec::new();
+    for item in incoming {
+        let key = item
+            .get("chunk_id")
+            .or_else(|| item.get("source"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let is_new = match key {
+            Some(k) => existing_keys.insert(k),
+            None => true,
+        };
+        if is_new {
+            target.push(item.clone());
+            added.push(item.clone());
+        }
+    }
+    added
 }
 
 async fn run_agentic_turn_task(mut args: TurnTaskArgs) -> Option<StreamEvent> {
@@ -1120,6 +1349,29 @@ async fn run_agentic_turn_task(mut args: TurnTaskArgs) -> Option<StreamEvent> {
     } else {
         None
     };
+
+    if !args.knowledge_bases.is_empty() && !args.cancel.is_cancelled() {
+        let (kb_context_block, kb_sources) = build_auto_rag_context_and_sources(&args).await;
+        if !kb_context_block.is_empty()
+            && let Some(sys_msg) = args.history.first_mut()
+            && sys_msg.role == "system"
+        {
+            sys_msg.content.push_str(&kb_context_block);
+        }
+        let added = push_unique_sources(&mut all_sources, &kb_sources);
+        if !added.is_empty() {
+            let _ = args
+                .bus
+                .emit(
+                    StreamEventType::Sources,
+                    cap.clone(),
+                    "responding",
+                    "",
+                    json!({ "sources": added }),
+                )
+                .await;
+        }
+    }
 
     for iteration in 0..MAX_TOOL_ITERATIONS {
         if args.cancel.is_cancelled() {
@@ -1301,17 +1553,19 @@ async fn run_agentic_turn_task(mut args: TurnTaskArgs) -> Option<StreamEvent> {
             };
 
             if !output.sources.is_empty() {
-                all_sources.extend(output.sources.clone());
-                let _ = args
-                    .bus
-                    .emit(
-                        StreamEventType::Sources,
-                        cap.clone(),
-                        "responding",
-                        "",
-                        json!({ "sources": output.sources }),
-                    )
-                    .await;
+                let added = push_unique_sources(&mut all_sources, &output.sources);
+                if !added.is_empty() {
+                    let _ = args
+                        .bus
+                        .emit(
+                            StreamEventType::Sources,
+                            cap.clone(),
+                            "responding",
+                            "",
+                            json!({ "sources": added }),
+                        )
+                        .await;
+                }
             }
 
             let mut result_meta = json!({

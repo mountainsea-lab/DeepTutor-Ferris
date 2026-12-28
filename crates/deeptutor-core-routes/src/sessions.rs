@@ -203,6 +203,8 @@ pub async fn get_session_handler(
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let store = open_user_store(&paths, &user)?;
+        let current_owner = format!("rust-worker-{}", std::process::id());
+        let _ = store.fail_stale_active_turns(&current_owner, 120.0);
         let session = store.get_session_with_messages(&session_id).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,

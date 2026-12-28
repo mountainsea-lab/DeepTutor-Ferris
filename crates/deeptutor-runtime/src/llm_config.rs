@@ -174,12 +174,12 @@ fn check_native_admission_inner(
             Some((paths, uid, is_admin)) => {
                 let kb_root = paths.knowledge_bases_dir_for_user(uid, is_admin);
                 payload.knowledge_bases.iter().all(|kb| {
-                    let clean = kb.trim();
+                    let clean = deeptutor_rag::index::normalize_kb_ref_name(kb);
                     !clean.is_empty()
                         && !clean.contains('/')
                         && !clean.contains('\\')
                         && !clean.contains("..")
-                        && deeptutor_rag::index::is_native_searchable_kb(&kb_root.join(clean))
+                        && deeptutor_rag::index::is_native_searchable_kb(&kb_root.join(&clean))
                 })
             }
             None => false,

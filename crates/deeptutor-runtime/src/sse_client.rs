@@ -10,6 +10,7 @@
 //!    including `thought` parts, `text` parts, `functionCall` parts, and `usageMetadata`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -181,10 +182,21 @@ pub enum LlmError {
     Http(#[from] reqwest::Error),
     #[error("Provider returned HTTP {status}: {body}")]
     ProviderStatus { status: u16, body: String },
+    #[error("Upstream LLM stream stalled with no data for {0}s")]
+    StreamTimeout(u64),
     #[error("Unsupported wire protocol for binding `{0}`")]
     UnsupportedProtocol(String),
     #[error("Turn cancelled")]
     Cancelled,
+}
+
+fn sse_idle_timeout() -> Duration {
+    let secs = std::env::var("DEEPTUTOR_LLM_STREAM_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(15, 600))
+        .unwrap_or(90);
+    Duration::from_secs(secs)
 }
 
 /// Backward-compatible helper streaming a single OpenAI-compatible step without tools.
@@ -368,10 +380,14 @@ async fn stream_openai_step(
     let mut result = LlmStepResult::default();
     let mut tool_acc: BTreeMap<usize, OpenAiToolCallAcc> = BTreeMap::new();
 
+    let idle_timeout = sse_idle_timeout();
     loop {
         let next_chunk = tokio::select! {
             () = cancel.cancelled() => return Err(LlmError::Cancelled),
-            chunk = byte_stream.next() => chunk,
+            res = tokio::time::timeout(idle_timeout, byte_stream.next()) => match res {
+                Ok(chunk) => chunk,
+                Err(_) => return Err(LlmError::StreamTimeout(idle_timeout.as_secs())),
+            },
         };
         let Some(chunk_res) = next_chunk else {
             break;
@@ -689,10 +705,14 @@ async fn stream_anthropic_step(
     let mut result = LlmStepResult::default();
     let mut tool_blocks: BTreeMap<usize, AnthropicToolBlock> = BTreeMap::new();
 
+    let idle_timeout = sse_idle_timeout();
     loop {
         let next_chunk = tokio::select! {
             () = cancel.cancelled() => return Err(LlmError::Cancelled),
-            chunk = byte_stream.next() => chunk,
+            res = tokio::time::timeout(idle_timeout, byte_stream.next()) => match res {
+                Ok(chunk) => chunk,
+                Err(_) => return Err(LlmError::StreamTimeout(idle_timeout.as_secs())),
+            },
         };
         let Some(chunk_res) = next_chunk else {
             break;
@@ -971,10 +991,14 @@ async fn stream_gemini_step(
     let mut think_filter = InlineThinkFilter::new();
     let mut result = LlmStepResult::default();
 
+    let idle_timeout = sse_idle_timeout();
     loop {
         let next_chunk = tokio::select! {
             () = cancel.cancelled() => return Err(LlmError::Cancelled),
-            chunk = byte_stream.next() => chunk,
+            res = tokio::time::timeout(idle_timeout, byte_stream.next()) => match res {
+                Ok(chunk) => chunk,
+                Err(_) => return Err(LlmError::StreamTimeout(idle_timeout.as_secs())),
+            },
         };
         let Some(chunk_res) = next_chunk else {
             break;
