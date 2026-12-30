@@ -1,6 +1,8 @@
 //! Built-in `ChannelAdapter` implementations (`Phase 1` + `Phase 2` Domestic + `Phase 3` International/Community).
 
 #[cfg(feature = "domestic")]
+pub mod agent_wechat;
+#[cfg(feature = "domestic")]
 pub mod dingtalk;
 #[cfg(feature = "international")]
 pub mod discord;

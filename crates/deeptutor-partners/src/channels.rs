@@ -779,7 +779,7 @@ mod tests {
 
     #[tokio::test]
     async fn exercises_m11_telegram_discord_slack_zulip_mattermost_and_hmac() {
-        assert_eq!(all_channel_schemas().len(), 17);
+        assert_eq!(all_channel_schemas().len(), 18);
 
         let app = Router::new()
             .route(

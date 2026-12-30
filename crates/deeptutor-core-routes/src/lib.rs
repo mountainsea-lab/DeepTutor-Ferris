@@ -6,6 +6,7 @@
 //! - `GET /api/system/memory`
 //! - `GET /api/system/update/job`
 
+pub mod agent_wechat_bridge;
 pub mod auth_routes;
 pub mod book_routes;
 pub mod business_tail_routes;

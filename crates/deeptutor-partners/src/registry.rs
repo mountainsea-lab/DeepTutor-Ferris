@@ -7,6 +7,8 @@ use std::sync::Arc;
 use crate::PartnerError;
 use crate::adapter::{AdapterFactory, ChannelAdapter};
 #[cfg(feature = "domestic")]
+use crate::adapters::agent_wechat::AgentWechatAdapterFactory;
+#[cfg(feature = "domestic")]
 use crate::adapters::dingtalk::DingTalkAdapterFactory;
 #[cfg(feature = "international")]
 use crate::adapters::discord::DiscordAdapterFactory;
@@ -56,6 +58,7 @@ impl ChannelRegistry {
         let mut reg = Self::new();
         #[cfg(feature = "domestic")]
         {
+            reg.register(Arc::new(AgentWechatAdapterFactory));
             reg.register(Arc::new(FeishuAdapterFactory));
             reg.register(Arc::new(DingTalkAdapterFactory));
             reg.register(Arc::new(WeComAdapterFactory));

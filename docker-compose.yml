@@ -32,3 +32,21 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+
+  # Optional sidecar for the `agent_wechat` channel (includes FFmpeg for native SILK voice notes).
+  # Launch both services together with:
+  #   docker compose --profile wechat up -d
+  # Then set `hub_url: http://agent-wechat:6174` in DeepTutor Partner -> Channels -> Agent WeChat.
+  agent-wechat:
+    profiles: ["wechat"]
+    image: ${AGENT_WECHAT_IMAGE:-ghcr.io/thisnick/agent-wechat:latest}
+    container_name: deeptutor-agent-wechat
+    restart: unless-stopped
+    volumes:
+      - ./data/agent-wechat:/data
+    environment:
+      AGENT_WECHAT_DATA_DIR: /data
+      TZ: ${TZ:-Asia/Shanghai}
+    # Bind strictly to localhost on the host so the daemon is never exposed publicly.
+    ports:
+      - "127.0.0.1:6174:6174"

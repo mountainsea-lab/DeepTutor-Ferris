@@ -10,8 +10,10 @@
 //!    including `thought` parts, `text` parts, `functionCall` parts, and `usageMetadata`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
+use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -38,11 +40,75 @@ pub struct ToolSchema {
     pub parameters: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
+impl ImageAttachment {
+    /// Load a local image file and encode it as base64 if within `max_bytes`.
+    pub fn from_file(path: &Path, max_bytes: usize) -> Result<Self, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Failed reading image {}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("Image {} is empty", path.display()));
+        }
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "Image {} exceeds vision size limit ({} > {} bytes)",
+                path.display(),
+                bytes.len(),
+                max_bytes
+            ));
+        }
+        let mime_type = infer_image_mime(path, &bytes).to_string();
+        let base64_data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(Self {
+            mime_type,
+            base64_data,
+        })
+    }
+
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime_type, self.base64_data)
+    }
+}
+
+fn infer_image_mime(path: &Path, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/jpeg",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +124,7 @@ impl ChatMessage {
         Self {
             role: "system".to_string(),
             content: content.into(),
+            images: Vec::new(),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -69,6 +136,19 @@ impl ChatMessage {
         Self {
             role: "user".to_string(),
             content: content.into(),
+            images: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        }
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<ImageAttachment>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            images,
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -80,6 +160,7 @@ impl ChatMessage {
         Self {
             role: "assistant".to_string(),
             content: content.into(),
+            images: Vec::new(),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -95,6 +176,7 @@ impl ChatMessage {
         Self {
             role: "assistant".to_string(),
             content: content.into(),
+            images: Vec::new(),
             tool_calls: if tool_calls.is_empty() {
                 None
             } else {
@@ -114,6 +196,7 @@ impl ChatMessage {
         Self {
             role: "tool".to_string(),
             content: content.into(),
+            images: Vec::new(),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             name: Some(name.into()),
@@ -291,6 +374,18 @@ fn serialize_openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
                 if let Some(ref reasoning) = m.reasoning_content {
                     obj.insert("reasoning_content".to_string(), json!(reasoning));
                 }
+            } else if !m.images.is_empty() {
+                let mut parts = Vec::with_capacity(m.images.len() + 1);
+                if !m.content.is_empty() {
+                    parts.push(json!({ "type": "text", "text": m.content }));
+                }
+                for img in &m.images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": img.data_url() }
+                    }));
+                }
+                obj.insert("content".to_string(), Value::Array(parts));
             } else {
                 obj.insert("content".to_string(), json!(m.content));
             }
@@ -580,7 +675,25 @@ fn serialize_anthropic_messages(messages: &[ChatMessage]) -> (String, Vec<Value>
                 }
             }
             "user" => {
-                out.push(json!({ "role": "user", "content": m.content }));
+                if !m.images.is_empty() {
+                    let mut blocks = Vec::with_capacity(m.images.len() + 1);
+                    for img in &m.images {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.mime_type,
+                                "data": img.base64_data,
+                            }
+                        }));
+                    }
+                    if !m.content.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": m.content }));
+                    }
+                    out.push(json!({ "role": "user", "content": blocks }));
+                } else {
+                    out.push(json!({ "role": "user", "content": m.content }));
+                }
             }
             "assistant" => {
                 let mut blocks = Vec::new();
@@ -884,9 +997,21 @@ fn serialize_gemini_payload(messages: &[ChatMessage], tools: &[ToolSchema]) -> V
                 }
             }
             "user" => {
+                let mut parts = Vec::with_capacity(m.images.len() + 1);
+                for img in &m.images {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": img.mime_type,
+                            "data": img.base64_data,
+                        }
+                    }));
+                }
+                if !m.content.is_empty() || parts.is_empty() {
+                    parts.push(json!({ "text": m.content }));
+                }
                 contents.push(json!({
                     "role": "user",
-                    "parts": [{ "text": m.content }]
+                    "parts": parts
                 }));
             }
             "assistant" => {
@@ -1260,5 +1385,51 @@ mod tests {
         assert_eq!(step.usage.total_tokens, 12);
         assert_eq!(step.tool_calls.len(), 1);
         assert_eq!(step.tool_calls[0].name, "paper_search");
+    }
+
+    #[test]
+    fn serializes_multimodal_images_for_openai_anthropic_and_gemini() {
+        let img = ImageAttachment {
+            mime_type: "image/png".to_string(),
+            base64_data: "iVBORw0KGgo=".to_string(),
+        };
+        let msgs = vec![
+            ChatMessage::system("You are a math tutor."),
+            ChatMessage::user_with_images("Solve problem 3", vec![img]),
+        ];
+
+        // OpenAI format
+        let oa = serialize_openai_messages(&msgs);
+        let oa_parts = oa[1]["content"].as_array().expect("openai content array");
+        assert_eq!(oa_parts.len(), 2);
+        assert_eq!(oa_parts[0]["type"], "text");
+        assert_eq!(oa_parts[0]["text"], "Solve problem 3");
+        assert_eq!(oa_parts[1]["type"], "image_url");
+        assert_eq!(
+            oa_parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        // Anthropic format
+        let (sys, ant) = serialize_anthropic_messages(&msgs);
+        assert_eq!(sys, "You are a math tutor.");
+        let ant_blocks = ant[0]["content"]
+            .as_array()
+            .expect("anthropic content array");
+        assert_eq!(ant_blocks.len(), 2);
+        assert_eq!(ant_blocks[0]["type"], "image");
+        assert_eq!(ant_blocks[0]["source"]["media_type"], "image/png");
+        assert_eq!(ant_blocks[0]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(ant_blocks[1]["type"], "text");
+
+        // Gemini format
+        let gem = serialize_gemini_payload(&msgs, &[]);
+        let gem_parts = gem["contents"][0]["parts"]
+            .as_array()
+            .expect("gemini parts array");
+        assert_eq!(gem_parts.len(), 2);
+        assert_eq!(gem_parts[0]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(gem_parts[0]["inlineData"]["data"], "iVBORw0KGgo=");
+        assert_eq!(gem_parts[1]["text"], "Solve problem 3");
     }
 }

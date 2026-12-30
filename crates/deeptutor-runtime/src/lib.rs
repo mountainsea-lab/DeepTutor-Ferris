@@ -28,8 +28,8 @@ pub use protocol::{
     TurnFailureCode, TurnQueryState, TurnStatus, UserAnswer,
 };
 pub use sse_client::{
-    ChatMessage, LlmStepResult, LlmStreamChunk, LlmUsage, ToolCall, ToolSchema, complete_text,
-    stream_chat_completions, stream_llm_step,
+    ChatMessage, ImageAttachment, LlmStepResult, LlmStreamChunk, LlmUsage, ToolCall, ToolSchema,
+    complete_text, stream_chat_completions, stream_llm_step,
 };
 pub use think_stream::{InlineThinkFilter, ThinkSegmentKind};
 pub use tools::{NATIVE_TOOL_NAMES, NativeToolRegistry, is_native_tool_name};

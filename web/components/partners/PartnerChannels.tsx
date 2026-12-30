@@ -21,6 +21,7 @@ import {
   type JsonSchema,
 } from "@/components/partners/schema-form";
 import WeixinQrLogin from "@/components/partners/WeixinQrLogin";
+import AgentWechatConnectPanel from "@/components/partners/AgentWechatConnectPanel";
 import ChannelIcon from "@/components/partners/ChannelIcon";
 import ChannelOnboardingPanel from "@/components/partners/ChannelOnboardingPanel";
 import ChannelRuntimeStatus from "@/components/partners/ChannelRuntimeStatus";
@@ -362,6 +363,12 @@ export default function PartnerChannels({
                     <WeixinQrLogin
                       partnerId={partnerId}
                       onConfirmed={onWeixinConnected}
+                    />
+                  )}
+                  {activeChannel === "agent_wechat" && partnerId && (
+                    <AgentWechatConnectPanel
+                      partnerId={partnerId}
+                      onConnected={onWeixinConnected}
                     />
                   )}
                   {Object.entries(

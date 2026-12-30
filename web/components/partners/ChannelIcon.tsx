@@ -245,6 +245,23 @@ export default function ChannelIcon({
   if (key === "msteams")
     return <MSTeamsIcon size={size} className={className} />;
   if (key === "napcat") return <NapCatIcon size={size} className={className} />;
+  if (key === "agent_wechat") {
+    return (
+      <span
+        aria-hidden
+        className={`flex shrink-0 select-none items-center justify-center rounded-[5px] font-bold text-white ${className}`}
+        style={{
+          width: size,
+          height: size,
+          background: "#059669",
+          fontSize: size * 0.48,
+          letterSpacing: "-0.03em",
+        }}
+      >
+        WX
+      </span>
+    );
+  }
   const brand = BRAND_PATHS[key];
   if (brand) {
     return (

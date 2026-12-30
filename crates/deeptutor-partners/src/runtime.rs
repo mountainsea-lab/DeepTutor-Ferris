@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::PartnerError;
 use crate::adapter::{AdapterContext, ChannelAdapter};
 use crate::bus::{DeadLetterEntry, MessageBus, PublishOutcome};
 use crate::protocol::{
-    ChannelAccountConfig, ChannelConnectionState, ChannelHealth, InboundMessage, now_unix_secs,
+    ChannelAccountConfig, ChannelConnectionState, ChannelHealth, InboundMessage, MessageReceipt,
+    OutboundMessage, OutboundReply, now_unix_secs,
 };
 use crate::registry::ChannelRegistry;
 use crate::router::{
@@ -222,16 +224,17 @@ impl ChannelSupervisor {
                 }
 
                 // 4. Built-in command interception or LLM orchestrator invocation.
-                let reply = if let Some(cmd) = parse_builtin_command(&msg.text()) {
-                    match orchestrator.handle_command(cmd, &msg).await {
+                let rich_reply = if let Some(cmd) = parse_builtin_command(&msg.text()) {
+                    let cmd_text = match orchestrator.handle_command(cmd, &msg).await {
                         Some(custom) => custom,
                         None => {
                             cmd.default_reply(&consumer_pid, &msg.session_key(), &msg.channel_id)
                         }
-                    }
+                    };
+                    OutboundReply::text(cmd_text)
                 } else {
-                    match orchestrator.handle_inbound(msg.clone()).await {
-                        Ok(text) => text,
+                    match orchestrator.handle_inbound_rich(msg.clone()).await {
+                        Ok(reply) => reply,
                         Err(err) => {
                             if let Some(ref h_lock) = ch_health
                                 && let Ok(mut h) = h_lock.write()
@@ -242,6 +245,7 @@ impl ChannelSupervisor {
                         }
                     }
                 };
+                let reply = rich_reply.text.clone();
 
                 // 5. Outbound routing via adapter with chunking, retry backoff, and dead-letter capture.
                 if let Some(adapter) = consumer_adapters
@@ -291,6 +295,34 @@ impl ChannelSupervisor {
                                 error: err.to_string(),
                                 text_preview: reply.chars().take(160).collect(),
                             });
+                        }
+                    }
+
+                    // 5b. Best-effort delivery of any additional outbound attachments (e.g. TTS voice note).
+                    for att in rich_reply.attachments {
+                        let mut out_att = OutboundMessage::from_attachment(
+                            adapter.channel_type(),
+                            adapter.account_id(),
+                            &msg.conversation_id,
+                            att,
+                        );
+                        out_att.thread_id = msg.thread_id.clone();
+                        match adapter.send(out_att).await {
+                            Ok(_) => {
+                                if let Some(ref h_lock) = ch_health
+                                    && let Ok(mut h) = h_lock.write()
+                                {
+                                    h.outbound_ok += 1;
+                                    h.last_event_at = Some(now_unix_secs());
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(ref h_lock) = ch_health
+                                    && let Ok(mut h) = h_lock.write()
+                                {
+                                    h.last_error = Some(format!("attachment send degraded: {err}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -377,6 +409,52 @@ impl ChannelSupervisor {
         let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let rt = map.get(partner_id)?;
         rt.adapters.get(channel_key).cloned()
+    }
+
+    /// Proactively deliver an `OutboundMessage` through a running partner's active adapter
+    /// (used for async KB indexing completion notices, scheduled study reminders, etc.).
+    pub async fn send_outbound(
+        &self,
+        partner_id: &str,
+        message: OutboundMessage,
+    ) -> Result<MessageReceipt, PartnerError> {
+        let (adapter, health_lock) = {
+            let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = map.get(partner_id).ok_or_else(|| {
+                PartnerError::Channel(format!("Partner `{partner_id}` supervisor is not running"))
+            })?;
+            let acc_key = format!("{}:{}", message.channel_id, message.account_id);
+            let adapter = rt
+                .adapters
+                .get(&acc_key)
+                .or_else(|| rt.adapters.get(&message.channel_id))
+                .cloned()
+                .ok_or_else(|| {
+                    PartnerError::Channel(format!(
+                        "Channel `{}` is not active for partner `{partner_id}`",
+                        message.channel_id
+                    ))
+                })?;
+            let health = rt.health_map.get(&message.channel_id).cloned();
+            (adapter, health)
+        };
+
+        let res = adapter.send(message).await;
+        if let Some(h_lock) = health_lock
+            && let Ok(mut h) = h_lock.write()
+        {
+            match &res {
+                Ok(_) => {
+                    h.outbound_ok += 1;
+                    h.last_event_at = Some(now_unix_secs());
+                }
+                Err(err) => {
+                    h.outbound_err += 1;
+                    h.last_error = Some(err.to_string());
+                }
+            }
+        }
+        res
     }
 
     /// Inspect dead-letter records for a running partner.

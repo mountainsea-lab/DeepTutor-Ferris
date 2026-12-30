@@ -14,6 +14,10 @@ use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post, put};
+use deeptutor_core_routes::agent_wechat_bridge::{
+    partner_agent_wechat_login_poll_handler, partner_agent_wechat_login_qr_handler,
+    partner_agent_wechat_login_start_handler, partner_agent_wechat_status_handler,
+};
 use deeptutor_core_routes::partners_runtime_routes::{
     CreateInvocationPayload, CreatePartnerGroupPayload, GroupHistoryQuery, GroupMessagePayload,
     GroupSeatRetryPayload, InvocationActionPayload, PartnerChatPayload, PartnerHistoryQuery,
@@ -88,6 +92,10 @@ pub fn active_routes() -> Vec<&'static str> {
             "GET /api/partners/{partner_id}/channels/status",
             "POST /api/partners/{partner_id}/channels/weixin/qr",
             "GET /api/partners/{partner_id}/channels/weixin/qr/{session_id}",
+            "GET /api/partners/{partner_id}/channels/agent-wechat/status",
+            "POST /api/partners/{partner_id}/channels/agent-wechat/login",
+            "GET /api/partners/{partner_id}/channels/agent-wechat/login/{op_id}",
+            "GET /api/partners/{partner_id}/channels/agent-wechat/login/{op_id}/qr",
             "POST /api/partners/{partner_id}/channel-onboarding/start",
             "GET /api/partners/{partner_id}/channel-onboarding/{session_id}",
             "DELETE /api/partners/{partner_id}/channel-onboarding/{session_id}",
@@ -264,6 +272,22 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/partners/{partner_id}/channels/weixin/qr/{session_id}",
             get(route_partner_weixin_qr_poll).fallback(proxy_unported_method),
+        )
+        .route(
+            "/api/partners/{partner_id}/channels/agent-wechat/status",
+            get(route_partner_agent_wechat_status).fallback(proxy_unported_method),
+        )
+        .route(
+            "/api/partners/{partner_id}/channels/agent-wechat/login",
+            post(route_partner_agent_wechat_login_start).fallback(proxy_unported_method),
+        )
+        .route(
+            "/api/partners/{partner_id}/channels/agent-wechat/login/{op_id}",
+            get(route_partner_agent_wechat_login_poll).fallback(proxy_unported_method),
+        )
+        .route(
+            "/api/partners/{partner_id}/channels/agent-wechat/login/{op_id}/qr",
+            get(route_partner_agent_wechat_login_qr).fallback(proxy_unported_method),
         )
         .route(
             "/api/partners/{partner_id}/channel-onboarding/start",
@@ -806,6 +830,72 @@ async fn route_partner_weixin_qr_poll(
         Err(r) => return r,
     };
     partner_weixin_qr_poll_handler(state.core.paths.clone(), user, partner_id, session_id).await
+}
+
+async fn route_partner_agent_wechat_status(
+    State(state): State<AppState>,
+    Path(partner_id): Path<String>,
+    req: Request,
+) -> Response {
+    if unit_killed_to_original("PARTNERS") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let user = match require_user(&state, req.headers()) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    partner_agent_wechat_status_handler(state.core.paths.clone(), user, partner_id).await
+}
+
+async fn route_partner_agent_wechat_login_start(
+    State(state): State<AppState>,
+    Path(partner_id): Path<String>,
+    req: Request,
+) -> Response {
+    if unit_killed_to_original("PARTNERS") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let user = match require_user(&state, req.headers()) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let payload: Map<String, Value> = parse_json_body(req).await.unwrap_or_default();
+    let force_qr = payload
+        .get("force_qr")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    partner_agent_wechat_login_start_handler(state.core.paths.clone(), user, partner_id, force_qr)
+        .await
+}
+
+async fn route_partner_agent_wechat_login_poll(
+    State(state): State<AppState>,
+    Path((partner_id, op_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    if unit_killed_to_original("PARTNERS") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let user = match require_user(&state, req.headers()) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    partner_agent_wechat_login_poll_handler(state.core.paths.clone(), user, partner_id, op_id).await
+}
+
+async fn route_partner_agent_wechat_login_qr(
+    State(state): State<AppState>,
+    Path((partner_id, op_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    if unit_killed_to_original("PARTNERS") {
+        return original::proxy(State(state.original), req).await;
+    }
+    let user = match require_user(&state, req.headers()) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    partner_agent_wechat_login_qr_handler(state.core.paths.clone(), user, partner_id, op_id).await
 }
 
 async fn route_partner_onboarding_start(

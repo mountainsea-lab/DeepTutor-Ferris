@@ -19,7 +19,7 @@ deeptutor-config = { path = "../deeptutor-config" }
 futures-util = "0.3"
 hmac = "0.12"
 rand = "0.8"
-reqwest = { version = "0.12.4", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12.4", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
@@ -36,6 +36,6 @@ uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
 
 [dev-dependencies]
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

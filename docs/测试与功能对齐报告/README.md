@@ -25,6 +25,7 @@
 | **02** | [02-全量交互测试Bug记录.md](./02-全量交互测试Bug记录.md) | 本次实测复现的全部 **8 个真实 Bug（BUG-01 ~ BUG-08）**，附精准复现路径、报错栈、Rust 源码文件与行号、Python/前端期望结构与修复方案 |
 | **03** | [03-Python与Rust功能缺失与深度差异清单.md](./03-Python与Rust功能缺失与深度差异清单.md) | 路由之外的**真实深度能力缺口**（IM 通道长连接与加解密、3 家 OAuth 上游换票、CLI 缺口命令、渲染器与 Electron 桌面端）以及 Rust 版超越 Python 版的增强项 |
 | **04** | [04-多渠道消息集成补齐方案.md](./04-多渠道消息集成补齐方案.md) | 对标 Python 17 渠道源码与多渠道架构设计的 Rust 分层方案（`ChannelAdapter / MessageBus / Registry / StreamingResponseRouter / Supervisor`）与 Phase 1–5 实施路线 |
+| **05** | [05-AgentWeChat微信深度集成设计方案.md](./05-AgentWeChat微信深度集成设计方案.md) | 基于 `agent-wechat` Sidecar HTTP+SSE 的独立 `agent_wechat` 渠道架构：双账号模型、本机 `wx serve` 接入、Phase A（语音双向伴学 + 拍题 VLM + 文档/公众号入库）与 Phase B（群聊/主动推送/微信收藏同步源） |
 
 ---
 

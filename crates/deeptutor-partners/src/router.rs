@@ -9,7 +9,9 @@ use tokio::sync::mpsc;
 
 use crate::PartnerError;
 use crate::adapter::{BoxFuture, ChannelAdapter};
-use crate::protocol::{InboundMessage, MessageContent, MessageReceipt, OutboundMessage};
+use crate::protocol::{
+    InboundMessage, MessageContent, MessageReceipt, OutboundMessage, OutboundReply,
+};
 
 /// Built-in slash commands intercepted before calling the Partner LLM agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,10 @@ pub enum BuiltInCommand {
     Stop,
     Status,
     Soul,
+    Kb,
+    Ingest,
+    Voice,
+    WhoAmI,
 }
 
 impl BuiltInCommand {
@@ -28,12 +34,16 @@ impl BuiltInCommand {
         match self {
             Self::Help => [
                 "Available Partner commands:",
-                "/help   - Show this command list",
-                "/new    - Start a new conversation session",
-                "/reset  - Reset current session context",
-                "/status - Inspect partner runtime and channel status",
-                "/soul   - Inspect active partner persona summary",
-                "/stop   - Stop the current active generation",
+                "/help           - Show this command list",
+                "/new            - Start a new conversation session",
+                "/reset          - Reset current session context",
+                "/status         - Inspect partner runtime and channel status",
+                "/soul           - Inspect active partner persona summary",
+                "/kb [name]      - View or switch active Knowledge Base for this chat",
+                "/ingest [kb]    - Confirm importing pending file/article into Knowledge Base",
+                "/voice [mode]   - Switch voice reply mode (off | match_voice | always)",
+                "/whoami         - Show your exact sender ID for allowlist setup",
+                "/stop           - Stop the current active generation",
             ]
             .join("\n"),
             Self::NewSession => format!(
@@ -49,11 +59,20 @@ impl BuiltInCommand {
                 "Partner `{partner_id}` is running on channel `{channel_id}` (session `{session_key}`)."
             ),
             Self::Soul => format!("Partner `{partner_id}` persona is active on `{channel_id}`."),
+            Self::Kb => format!(
+                "Use `/kb <name>` to bind a Knowledge Base for `{partner_id}` ({session_key})."
+            ),
+            Self::Ingest => "No pending document or article awaiting Knowledge Base import.".into(),
+            Self::Voice => {
+                "Use `/voice off`, `/voice match_voice`, or `/voice always` to configure voice replies."
+                    .into()
+            }
+            Self::WhoAmI => format!("Channel `{channel_id}` session `{session_key}`."),
         }
     }
 }
 
-/// Parse built-in slash commands such as `/help`, `/new`, `/status`, or `/help@my_bot`.
+/// Parse built-in slash commands such as `/help`, `/new`, `/kb`, `/ingest`, `/voice`, `/whoami`.
 pub fn parse_builtin_command(text: &str) -> Option<BuiltInCommand> {
     let trimmed = text.trim();
     if !trimmed.starts_with('/') {
@@ -72,6 +91,10 @@ pub fn parse_builtin_command(text: &str) -> Option<BuiltInCommand> {
         "/stop" => Some(BuiltInCommand::Stop),
         "/status" => Some(BuiltInCommand::Status),
         "/soul" => Some(BuiltInCommand::Soul),
+        "/kb" => Some(BuiltInCommand::Kb),
+        "/ingest" => Some(BuiltInCommand::Ingest),
+        "/voice" => Some(BuiltInCommand::Voice),
+        "/whoami" => Some(BuiltInCommand::WhoAmI),
         _ => None,
     }
 }
@@ -274,6 +297,15 @@ fn find_inline_break(window: &str) -> Option<usize> {
 pub trait OrchestratorCallback: Send + Sync {
     /// Generate the partner reply for a regular inbound message.
     fn handle_inbound(&self, msg: InboundMessage) -> BoxFuture<'_, Result<String, PartnerError>>;
+
+    /// Rich reply hook supporting optional outbound attachments (e.g. synthesized TTS voice note
+    /// or exported study file). Defaults to wrapping `handle_inbound`.
+    fn handle_inbound_rich(
+        &self,
+        msg: InboundMessage,
+    ) -> BoxFuture<'_, Result<OutboundReply, PartnerError>> {
+        Box::pin(async move { self.handle_inbound(msg).await.map(OutboundReply::text) })
+    }
 
     /// Optional override for built-in slash commands (`/help`, `/new`, `/status`, `/soul`, etc.).
     fn handle_command(

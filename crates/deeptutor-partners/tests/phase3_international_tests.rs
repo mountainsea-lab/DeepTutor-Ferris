@@ -43,11 +43,12 @@ impl OrchestratorCallback for Phase3EchoOrch {
 }
 
 #[test]
-fn registry_exposes_all_17_built_in_adapters() {
+fn registry_exposes_all_18_built_in_adapters() {
     let reg = ChannelRegistry::with_defaults();
     let types = reg.supported_types();
-    assert_eq!(types.len(), 17, "expected 17 built-in adapters: {types:?}");
+    assert_eq!(types.len(), 18, "expected 18 built-in adapters: {types:?}");
     for expected in [
+        "agent_wechat",
         "dingtalk",
         "discord",
         "email",

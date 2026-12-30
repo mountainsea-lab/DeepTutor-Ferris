@@ -81,7 +81,9 @@ use deeptutor_partners::adapters::wecom::WeComAdapter;
 use deeptutor_partners::adapters::weixin::{WeixinQrClient, WeixinQrOutcome};
 use deeptutor_partners::bus::PublishOutcome;
 use deeptutor_partners::config::{PartnerConfig, PartnerStore};
-use deeptutor_partners::protocol::{ChannelAccountConfig, InboundMessage, OutboundMessage};
+use deeptutor_partners::protocol::{
+    ChannelAccountConfig, InboundMessage, OutboundMessage, OutboundReply,
+};
 use deeptutor_partners::router::{
     BuiltInCommand, OrchestratorCallback, is_sender_allowed, parse_builtin_command,
 };
@@ -115,6 +117,22 @@ impl OrchestratorCallback for CorePartnerOrchestrator {
         })
     }
 
+    fn handle_inbound_rich(
+        &self,
+        msg: InboundMessage,
+    ) -> BoxFuture<'_, Result<OutboundReply, deeptutor_partners::PartnerError>> {
+        Box::pin(async move {
+            Ok(crate::agent_wechat_bridge::handle_rich_partner_inbound(
+                &self.paths,
+                partner_supervisor(),
+                &self.partner_id,
+                &self.cfg,
+                msg,
+            )
+            .await)
+        })
+    }
+
     fn handle_command(
         &self,
         cmd: BuiltInCommand,
@@ -122,7 +140,20 @@ impl OrchestratorCallback for CorePartnerOrchestrator {
     ) -> BoxFuture<'_, Option<String>> {
         let session_key = msg.session_key();
         let channel_id = msg.channel_id.clone();
+        let msg_cloned = msg.clone();
         Box::pin(async move {
+            if let Some(ext_reply) = crate::agent_wechat_bridge::handle_partner_extended_command(
+                &self.paths,
+                partner_supervisor(),
+                &self.partner_id,
+                &self.cfg,
+                cmd,
+                &msg_cloned,
+            )
+            .await
+            {
+                return Some(ext_reply);
+            }
             match cmd {
                 BuiltInCommand::Status => {
                     let snap = partner_supervisor().status_snapshot(&self.partner_id);

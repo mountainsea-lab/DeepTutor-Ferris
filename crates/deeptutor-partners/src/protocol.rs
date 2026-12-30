@@ -18,6 +18,57 @@ pub fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Normalized attachment kind for multimodal inbound/outbound channel transfers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    File,
+    Audio,
+    Video,
+    ArticleMarkdown,
+}
+
+/// Locally staged multimodal attachment carried inside `InboundMessage` / `OutboundMessage`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelAttachment {
+    pub kind: AttachmentKind,
+    pub local_path: String,
+    pub filename: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+}
+
+/// Rich orchestrator reply supporting text plus optional outbound media (e.g. TTS voice note / file).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutboundReply {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChannelAttachment>,
+}
+
+impl OutboundReply {
+    pub fn text(s: impl Into<String>) -> Self {
+        Self {
+            text: s.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn with_attachments(text: impl Into<String>, attachments: Vec<ChannelAttachment>) -> Self {
+        Self {
+            text: text.into(),
+            attachments,
+        }
+    }
+}
+
 /// Platform-neutral message payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -177,6 +228,39 @@ impl InboundMessage {
     pub fn text(&self) -> String {
         self.content.as_text()
     }
+
+    /// Retrieve strongly-typed locally staged attachments stored in `metadata["_attachments"]`.
+    pub fn attachments(&self) -> Vec<ChannelAttachment> {
+        self.metadata
+            .get("_attachments")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<Vec<ChannelAttachment>>(v).ok())
+            .unwrap_or_default()
+    }
+
+    /// Attach locally staged multimodal files to `metadata["_attachments"]`.
+    pub fn with_attachments(mut self, attachments: Vec<ChannelAttachment>) -> Self {
+        if !attachments.is_empty() {
+            if !self.metadata.is_object() {
+                self.metadata = json!({});
+            }
+            if let Some(obj) = self.metadata.as_object_mut() {
+                obj.insert(
+                    "_attachments".to_string(),
+                    serde_json::to_value(attachments).unwrap_or(Value::Array(Vec::new())),
+                );
+            }
+        }
+        self
+    }
+
+    /// Whether this inbound message originated from a voice note (e.g. WeChat voice transcript).
+    pub fn is_voice_origin(&self) -> bool {
+        self.metadata
+            .get("input_modality")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("voice"))
+    }
 }
 
 /// Unified outbound message routed back to a `ChannelAdapter`.
@@ -211,6 +295,58 @@ impl OutboundMessage {
             content: MessageContent::text(text),
             metadata: json!({}),
         }
+    }
+
+    /// Build a media outbound message carrying a locally staged `ChannelAttachment`.
+    pub fn from_attachment(
+        channel_id: impl Into<String>,
+        account_id: impl Into<String>,
+        conversation_id: impl Into<String>,
+        attachment: ChannelAttachment,
+    ) -> Self {
+        let content = match attachment.kind {
+            AttachmentKind::Image => MessageContent::Image {
+                file_id: attachment.local_path.clone(),
+                url: attachment.source_url.clone(),
+                caption: None,
+            },
+            AttachmentKind::Audio => MessageContent::Audio {
+                file_id: attachment.local_path.clone(),
+                duration_secs: None,
+            },
+            AttachmentKind::Video => MessageContent::Video {
+                file_id: attachment.local_path.clone(),
+            },
+            AttachmentKind::File | AttachmentKind::ArticleMarkdown => MessageContent::File {
+                file_id: attachment.local_path.clone(),
+                name: attachment.filename.clone(),
+                mime: if attachment.mime_type.is_empty() {
+                    None
+                } else {
+                    Some(attachment.mime_type.clone())
+                },
+            },
+        };
+        let metadata = json!({
+            "_attachment": serde_json::to_value(&attachment).unwrap_or(Value::Null),
+        });
+        Self {
+            channel_id: channel_id.into(),
+            account_id: account_id.into(),
+            conversation_id: conversation_id.into(),
+            reply_to: None,
+            thread_id: None,
+            content,
+            metadata,
+        }
+    }
+
+    /// Extract structured `ChannelAttachment` if this outbound message carries one.
+    pub fn attachment(&self) -> Option<ChannelAttachment> {
+        self.metadata
+            .get("_attachment")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<ChannelAttachment>(v).ok())
     }
 }
 

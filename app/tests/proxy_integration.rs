@@ -3974,7 +3974,7 @@ async fn handles_phase35_native_partners_crud_souls_secret_masking_and_channel_s
     let server = start_front_door(dead_upstream, paths).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. Channel schema returns all 17 native channels (11 M-11/OneBot + 5 M-09 domestic + 1 M-10 Matrix)
+    // 1. Channel schema returns all 18 native channels (11 M-11/OneBot + 6 domestic incl. agent_wechat + 1 M-10 Matrix)
     let schemas: Value = client
         .get(format!("http://{server}/api/partners/channels/schema"))
         .send()
@@ -3984,9 +3984,18 @@ async fn handles_phase35_native_partners_crud_souls_secret_masking_and_channel_s
         .await
         .unwrap();
     let ch_map = schemas["channels"].as_object().unwrap();
-    assert_eq!(ch_map.len(), 17);
+    assert_eq!(ch_map.len(), 18);
     for ch in [
-        "telegram", "discord", "slack", "feishu", "dingtalk", "wecom", "qq", "weixin", "matrix",
+        "telegram",
+        "discord",
+        "slack",
+        "feishu",
+        "dingtalk",
+        "wecom",
+        "qq",
+        "weixin",
+        "agent_wechat",
+        "matrix",
         "napcat",
     ] {
         assert!(ch_map.contains_key(ch), "missing channel schema {ch}");

@@ -522,6 +522,7 @@ impl TurnCoordinator {
                         chat_msgs.push(ChatMessage {
                             role: msg.role,
                             content: msg.content,
+                            images: Vec::new(),
                             tool_calls: None,
                             tool_call_id: None,
                             name: None,

@@ -111,6 +111,51 @@ pub fn domestic_channel_schemas() -> Map<String, Value> {
                 }
             }),
         ),
+        (
+            "agent_wechat",
+            "Agent WeChat (微信小号全模态 Sidecar)",
+            json!({
+                "enabled": false,
+                "hub_url": "http://127.0.0.1:6174",
+                "hub_token": "",
+                "wechat_account_id": "",
+                "account_mode": "dual_bot",
+                "require_allowlist": true,
+                "allow_from": [],
+                "allowed_groups": [],
+                "group_require_mention": true,
+                "voice_transcript_mode": "wechat_native",
+                "voice_reply_mode": "match_voice",
+                "tts_voice": "zh-CN-XiaoxiaoNeural",
+                "kb_ingest_mode": "confirm",
+                "default_kb_name": "",
+                "image_caption_debounce_ms": 2500,
+                "max_file_mb": 50
+            }),
+            &["hub_token"],
+            json!({
+                "type": "object",
+                "description": "Connect to a local or private `wx serve` daemon (unofficial personal-use client; strongly recommended to use a dedicated secondary WeChat account with a read/send/media scoped token).",
+                "properties": {
+                    "enabled": {"type": "boolean", "default": false, "title": "Enable Agent WeChat"},
+                    "hub_url": {"type": "string", "default": "http://127.0.0.1:6174", "title": "wx serve Hub URL"},
+                    "hub_token": {"type": "string", "title": "Scoped API Token (read/send/media, no admin)"},
+                    "wechat_account_id": {"type": "string", "title": "WeChat Account ID (leave blank to auto-detect)"},
+                    "account_mode": {"type": "string", "enum": ["dual_bot", "single_self"], "default": "dual_bot", "title": "Account Mode"},
+                    "require_allowlist": {"type": "boolean", "default": true, "title": "Fail-Closed Allowlist (Recommended)"},
+                    "allow_from": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Allowed WeChat IDs (wxid_*)"},
+                    "allowed_groups": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Allowed Groups (*@chatroom, Phase B)"},
+                    "group_require_mention": {"type": "boolean", "default": true, "title": "Require @mention in Groups"},
+                    "voice_transcript_mode": {"type": "string", "enum": ["wechat_native", "wav_only"], "default": "wechat_native", "title": "Voice Transcription Mode"},
+                    "voice_reply_mode": {"type": "string", "enum": ["off", "match_voice", "always"], "default": "match_voice", "title": "TTS Voice Note Reply Mode"},
+                    "tts_voice": {"type": "string", "default": "zh-CN-XiaoxiaoNeural", "title": "Edge TTS Voice"},
+                    "kb_ingest_mode": {"type": "string", "enum": ["confirm", "auto", "command_only"], "default": "confirm", "title": "File/Article KB Import Mode"},
+                    "default_kb_name": {"type": "string", "title": "Default Knowledge Base Name"},
+                    "image_caption_debounce_ms": {"type": "integer", "default": 2500, "title": "Image + Caption Merge Window (ms)"},
+                    "max_file_mb": {"type": "integer", "default": 50, "title": "Max Auto-Download Warning Size (MiB)"}
+                }
+            }),
+        ),
     ];
 
     let mut out = Map::new();
@@ -549,7 +594,7 @@ mod tests {
 
     #[tokio::test]
     async fn exercises_m09_feishu_dingtalk_wecom_qq_and_weixin_qr() {
-        assert_eq!(domestic_channel_schemas().len(), 5);
+        assert_eq!(domestic_channel_schemas().len(), 6);
 
         let app = Router::new()
             .route(
